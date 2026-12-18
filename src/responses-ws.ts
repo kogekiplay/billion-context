@@ -52,7 +52,7 @@ function releaseUpstreamWatchdog(response: Response, release: () => void): Respo
                 controller.enqueue(chunk.value);
             } catch (err) { controller.error(err); finish(); }
         },
-        async cancel(reason) { try { await reader.cancel(reason); } catch { /* upstream already gone */ } finish(); },
+        async cancel(reason) { finish(); try { await reader.cancel(reason); } catch { /* upstream already gone */ } },
     });
     return new Response(wrapped, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
@@ -92,6 +92,10 @@ export function extractWsOversizeError(error: unknown): ResponsesWsUpstreamError
 
 function object(value: unknown): value is JsonObject {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function errorStatus(value: unknown): number | undefined {
+    return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599 ? value : undefined;
 }
 
 // x.ai's Responses WebSocket rejects a stale previous_response_id with an
@@ -182,6 +186,7 @@ interface Checkpoint {
     id: string;
     request: JsonObject;
     output: unknown[];
+    interrupted?: boolean;
     /** #4804: prior checkpoint this one continued — steady-state deltas stay
      *  O(1) memory; expand() walks the chain only on the legacy fallback. */
     base?: Checkpoint;
@@ -193,6 +198,25 @@ interface Checkpoint {
      *  carries the complete reconstruction in request.input and re-baselines
      *  the chain for every level after it. */
     tail?: unknown[];
+}
+
+// Interrupted continuations must supply exactly the results of delivered calls.
+// Otherwise ask for full history before any part of the delta reaches a provider.
+function matchesInterruptedCalls(output: unknown[], input: unknown[]): boolean {
+    const pending = new Map<string, string>();
+    for (const item of output) {
+        if (!object(item) || item.type === "reasoning") continue;
+        if (typeof item.call_id !== "string" || pending.has(item.call_id)) return false;
+        pending.set(item.call_id, String(item.type) + "_output");
+    }
+    for (const item of input) {
+        if (!object(item) || typeof item.type !== "string") continue;
+        if (item.type.endsWith("_call")) return false;
+        if (!item.type.endsWith("_call_output")) continue;
+        if (typeof item.call_id !== "string" || pending.get(item.call_id) !== item.type || item.output == null) return false;
+        pending.delete(item.call_id);
+    }
+    return pending.size === 0;
 }
 
 /** #4804: output item types that are also LEGAL response.input items — the
@@ -255,6 +279,9 @@ export class ResponsesWsHistory {
         if (!Array.isArray(request.input)) throw new Error("response.create requires an input array");
         if (previous !== undefined && previous !== null) {
             if (previous !== this.checkpoint?.id) throw new Error("previous_response_not_found");
+            if (this.checkpoint?.interrupted && !matchesInterruptedCalls(this.checkpoint.output, request.input)) {
+                throw new Error("previous_response_not_found");
+            }
             // Replay the checkpoint chain oldest→newest. The base level always
             // carries a complete reconstruction in request.input; every later
             // level contributes only its own tail + output (its augmented body
@@ -304,7 +331,17 @@ export class ResponsesWsHistory {
 
     commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
-        if (Buffer.byteLength(JSON.stringify(request)) + Buffer.byteLength(JSON.stringify(response.output)) > this.limitBytes) {
+        this.save(request, response.id, response.output, opts);
+    }
+
+    commitInterrupted(request: JsonObject, id: string, output: JsonObject[], delta?: { id: string; tail: unknown[] }): void {
+        // No verified transcript anchor exists for a cancelled turn. Always
+        // expand the next continuation locally, including any prior delta chain.
+        this.save(request, id, output, { interrupted: true, continuedId: delta?.id, tail: delta?.tail });
+    }
+
+    private save(request: JsonObject, id: string, output: unknown[], opts?: { tailSig?: string; continuedId?: string; tail?: unknown[]; interrupted?: boolean }): void {
+        if (Buffer.byteLength(JSON.stringify(request)) + Buffer.byteLength(JSON.stringify(output)) > this.limitBytes) {
             this.clear();
             return;
         }
@@ -315,9 +352,10 @@ export class ResponsesWsHistory {
         const prior = this.checkpoint;
         const chained = contId !== undefined && prior !== undefined && contId === prior.id;
         this.checkpoint = {
-            id: response.id,
+            id,
             request,
-            output: response.output,
+            output,
+            ...(opts?.interrupted ? { interrupted: true } : {}),
             ...(chained && prior ? { base: prior } : {}),
             ...(opts?.tailSig ? { tailSig: opts.tailSig } : {}),
             ...(opts?.tail ? { tail: [...opts.tail] } : {}),
@@ -451,6 +489,7 @@ export class ResponsesWsUpstream {
     }
 
     async fetch(url: string, options: FetchOptions, rotateRetry = true): Promise<Response> {
+        options.signal?.throwIfAborted();
         const bodyText = bodyToText(options.body);
         if (options.method !== "POST" || !new URL(url).pathname.endsWith("/responses") || bodyText === undefined) throw new Error("Unsupported request in Responses WebSocket transport");
         const parsed: unknown = JSON.parse(bodyText);
@@ -473,6 +512,7 @@ export class ResponsesWsUpstream {
         try {
             socket = await this.connect(url, options);
         } catch (error) {
+            options.signal?.throwIfAborted();
             // #3342: supplier refused the WS upgrade before any generation request
             // was sent → egress over plain HTTP /responses+SSE instead. Any other
             // failure (abort, non-handshake error) propagates unchanged.
@@ -481,6 +521,7 @@ export class ResponsesWsUpstream {
             this.log("debug", "upstream egress mode=http reason=ws-handshake-refused");
             return this.egressHttp(url, options, body, egressTransportFields);
         }
+        options.signal?.throwIfAborted();
         if (this.active) throw new Error("Responses WebSocket exchange already active");
         const request = this.history.continuation(body);
         const connection = this.connectionGeneration;
@@ -564,7 +605,7 @@ export class ResponsesWsUpstream {
                         }
                         clean();
                         this.resetHistory("upstream-error");
-                        const status = typeof bare.frame.status === "number" && bare.frame.status >= 400 && bare.frame.status <= 599 ? bare.frame.status : 400;
+                        const status = errorStatus(bare.frame.status) ?? 400;
                         this.log("warn", `upstream rejected phase=await-first-event status=${status}`);
                         resolve(new Response(JSON.stringify(bare.frame), { status, headers: { "content-type": "application/json" } }));
                         return;
@@ -605,7 +646,7 @@ export class ResponsesWsUpstream {
                         }
                         clean();
                         this.resetHistory("upstream-error");
-                        const status = typeof frame.status === "number" && frame.status >= 400 && frame.status <= 599 ? frame.status : 400;
+                        const status = errorStatus(frame.status) ?? (this.forwardTransportFields && !object(frame.error) ? 502 : 400);
                         this.log("warn", `upstream rejected phase=await-first-event status=${status}`);
                         resolve(new Response(JSON.stringify(frame), { status, headers: { "content-type": "application/json" } }));
                         return;
@@ -624,7 +665,11 @@ export class ResponsesWsUpstream {
                         settled = true;
                         const readable = new ReadableStream<Uint8Array>({
                             start: c => { controller = c; },
-                            cancel: () => { fail(new DOMException("Aborted", "AbortError"), "response-cancel"); this.close("response-cancel"); },
+                            cancel: () => {
+                                if (ended) return;
+                                fail(new DOMException("Aborted", "AbortError"), "response-cancel");
+                                this.close("response-cancel");
+                            },
                         }, { highWaterMark: this.requestBytes, size: chunk => chunk.byteLength });
                         resolve(new Response(readable, { headers: { "content-type": "text/event-stream" } }));
                     }
@@ -659,8 +704,81 @@ export class ResponsesWsUpstream {
     }
 }
 
-function errorFrame(code: string, message: string, status = 400): string {
-    return JSON.stringify({ type: "error", status, error: { type: "invalid_request_error", code, message } });
+function errorFrame(code: string, message: string, status = 400): JsonObject {
+    return { type: "error", status, error: { type: "invalid_request_error", code, message } };
+}
+
+// Codex requires a wrapped WebSocket error even when the relay produced a flat SSE error.
+function responseError(details: JsonObject, statusCode: number, codex: boolean): JsonObject {
+    const status = (codex ? errorStatus(details.status) : undefined) ?? errorStatus(statusCode) ?? 502;
+    const { error, code, message, detail } = details;
+    if (object(error)) return { ...details, type: "error", status };
+    if (codex && (typeof code === "string" || typeof message === "string")) {
+        return { type: "error", status, error: {
+            code: typeof code === "string" ? code : "upstream_error",
+            message: typeof message === "string" ? message : "Upstream error",
+        } };
+    }
+    const wrapped = typeof error === "string"
+        ? { code: "proxy_failure", message: typeof detail === "string" && detail && detail !== error ? `${error}: ${detail}` : error }
+        : { code: "incomplete_response", message: "Responses exchange ended without a terminal event" };
+    return { ...details, type: "error", status, error: wrapped };
+}
+
+// Only client-visible events identify the turn. The ACP loop can consume
+// several upstream responses and expose just one response.created.
+class ResponsesWsTurn {
+    readonly abort = new AbortController();
+    res?: ResponsesWsResponse;
+    id?: string;
+    terminal?: string;
+    private readonly delivered: JsonObject[] = [];
+    private throughCall = 0;
+    private bytes = 0;
+    private unsafe = false;
+
+    constructor(
+        readonly request: JsonObject,
+        readonly delta: { id: string; tail: unknown[] } | undefined,
+        readonly codex: boolean,
+        private readonly interruptBudget: number,
+    ) {}
+
+    get prewarm(): boolean {
+        return this.request.generate === false && Array.isArray(this.request.input) && this.request.input.length === 0;
+    }
+
+    observe(frame: JsonObject, payload: string): void {
+        if (frame.type === "response.created") {
+            const id = object(frame.response) ? frame.response.id : undefined;
+            if (this.id) this.unsafe = true;
+            this.id = typeof id === "string" ? id : undefined;
+        } else if (["response.completed", "response.incomplete", "response.failed", "error"].includes(String(frame.type))) {
+            this.terminal = String(frame.type);
+        } else if (frame.type === "response.output_item.done" && this.codex && !this.unsafe) {
+            const item = frame.item;
+            if (!object(item) || typeof item.type !== "string") return;
+            const call = item.type.endsWith("_call");
+            if (!call && item.type !== "reasoning") return;
+            if (item.status !== undefined && item.status !== "completed") return;
+            if (call && (typeof item.call_id !== "string" || !item.call_id.trim())) return;
+            this.bytes += Buffer.byteLength(payload);
+            const named = item.type === "function_call" || item.type === "custom_tool_call";
+            const malformed = (named && (typeof item.name !== "string" || !item.name.trim())) ||
+                (item.type === "function_call" && typeof item.arguments !== "string") ||
+                (item.type === "custom_tool_call" && typeof item.input !== "string");
+            if (malformed || !this.id || (frame.response_id !== undefined && frame.response_id !== this.id) || this.bytes > this.interruptBudget) {
+                this.unsafe = true;
+                return;
+            }
+            this.delivered.push(item);
+            if (call) this.throughCall = this.delivered.length;
+        }
+    }
+
+    interruptedOutput(): JsonObject[] | undefined {
+        return this.unsafe ? undefined : this.delivered.slice(0, this.throughCall);
+    }
 }
 
 class ResponsesWsResponse extends http.ServerResponse {
@@ -672,9 +790,9 @@ class ResponsesWsResponse extends http.ServerResponse {
     private readonly output = new ResponsesWsOutput();
     response?: JsonObject;
     restoredOutputItems = 0;
-    terminal = false;
+    get terminal(): boolean { return this.turn.terminal !== undefined; }
 
-    constructor(req: http.IncomingMessage, private readonly peer: WebSocket) {
+    constructor(req: http.IncomingMessage, private readonly peer: WebSocket, private readonly turn: ResponsesWsTurn, private readonly onTerminal: () => void) {
         super(req);
         Object.defineProperty(this, "headersSent", { get: () => this.sent });
         Object.defineProperty(this, "writableEnded", { get: () => this.ended });
@@ -694,8 +812,9 @@ class ResponsesWsResponse extends http.ServerResponse {
     override write(chunk: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
     override write(chunk: string | Uint8Array, encoding: BufferEncoding, callback?: (error?: Error | null) => void): boolean;
     override write(chunk: string | Uint8Array, encoding?: BufferEncoding | ((error?: Error | null) => void), callback?: (error?: Error | null) => void): boolean {
-        this.sent = true;
         const cb = typeof encoding === "function" ? encoding : callback;
+        if (this.destroyed || this.ended || this.terminal) { cb?.(); return true; }
+        this.sent = true;
         this.buffer += typeof chunk === "string" ? chunk : this.decoder.decode(chunk, { stream: true });
         if (this.buffer.length > this.limitBytes) throw new Error("Responses WebSocket output buffer limit exceeded");
         this.buffer = normalizeSseLineEndings(this.buffer);
@@ -708,12 +827,23 @@ class ResponsesWsResponse extends http.ServerResponse {
         return true;
     }
 
+    private send(frame: unknown, payload = JSON.stringify(frame)): void {
+        if (this.peer.readyState !== WebSocket.OPEN) return;
+        this.peer.send(payload, { binary: false });
+        if (object(frame)) this.turn.observe(frame, payload);
+        if (this.terminal && this.turn.codex) this.onTerminal();
+    }
+
+    fail(code: string, message: string, status: number): void {
+        if (!this.terminal && !this.destroyed) this.send(errorFrame(code, message, status));
+    }
+
     private drainSse(): void {
         let index: number;
-        while ((index = this.buffer.indexOf("\n\n")) >= 0) {
+        while (!this.terminal && (index = this.buffer.indexOf("\n\n")) >= 0) {
             const block = this.buffer.slice(0, index);
             this.buffer = this.buffer.slice(index + 2);
-            const data = block.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
+            const data = sseEventData(block);
             if (!data || data === "[DONE]") continue;
             const frame: unknown = JSON.parse(data);
             if (object(frame)) {
@@ -723,9 +853,12 @@ class ResponsesWsResponse extends http.ServerResponse {
                     const terminal = object(frame.response) && Array.isArray(frame.response.output) ? frame.response.output.length : 0;
                     this.restoredOutputItems = (completed.output as unknown[]).length - terminal;
                 }
-                if (["response.completed", "response.failed", "response.incomplete", "error"].includes(String(frame.type))) this.terminal = true;
+                if (this.turn.codex && frame.type === "error") {
+                    this.send(responseError(frame, this.statusCode, true));
+                    continue;
+                }
             }
-            if (this.peer.readyState === WebSocket.OPEN) this.peer.send(data, { binary: false });
+            this.send(frame, data);
         }
     }
 
@@ -733,7 +866,7 @@ class ResponsesWsResponse extends http.ServerResponse {
     override end(chunk: unknown, callback?: () => void): this;
     override end(chunk: unknown, encoding: BufferEncoding, callback?: () => void): this;
     override end(chunk?: unknown, encoding?: BufferEncoding | (() => void), callback?: () => void): this {
-        if (this.ended) return this;
+        if (this.ended || this.destroyed) return this;
         if (typeof chunk === "string" || chunk instanceof Uint8Array) this.write(chunk);
         // #2323: resolve a CRLF/lone-CR whose final byte arrived last (held back by
         // the streaming normalizer) so a complete terminal frame isn't lost.
@@ -742,21 +875,14 @@ class ResponsesWsResponse extends http.ServerResponse {
         if (!this.terminal && this.peer.readyState === WebSocket.OPEN) {
             let details: unknown;
             try { details = JSON.parse(this.buffer); } catch { details = undefined; }
-            const status = this.statusCode >= 400 ? this.statusCode : 502;
-            if (!object(details)) {
-                this.peer.send(errorFrame("incomplete_response", "Responses exchange ended without a terminal event", status));
+            const status = errorStatus(this.statusCode) ?? 502;
+            if (this.turn.prewarm && (!this.turn.codex || !object(details))) {
+                if (this.statusCode >= 300) this.fail("probe_failed", "Warmup failed", status);
+                else this.fail("incomplete_response", "Warmup ended without a terminal event", 502);
+            } else if (object(details)) {
+                this.send(responseError(details, status, this.turn.codex));
             } else {
-                // #4601: the WS-lane error contract is { type, status, error: { code?, message?, headers? } }
-                // (codex parse_wrapped_websocket_error_event) — a string `error` fails that deserialization and
-                // codex waits out its idle timeout instead of failing fast. Normalize at this one conversion
-                // point; the HTTP lanes keep their own string-error contract untouched.
-                const rawError = details.error;
-                const detailText = typeof details.detail === "string" ? details.detail : "";
-                const error: Record<string, unknown> = object(rawError) ? rawError
-                    : typeof rawError === "string"
-                        ? { code: "proxy_failure", message: detailText !== "" && detailText !== rawError ? `${rawError}: ${detailText}` : rawError }
-                        : { code: "incomplete_response", message: "Responses exchange ended without a terminal event" };
-                this.peer.send(JSON.stringify({ ...details, error, type: "error", status }));
+                this.fail("incomplete_response", "Responses exchange ended without a terminal event", status);
             }
         }
         this.ended = true;
@@ -776,28 +902,90 @@ class ResponsesWsResponse extends http.ServerResponse {
 // re-frames pipeline output for the client.
 
 export class ResponsesWsSession implements WsBridgeSession {
-    private readonly transport: ResponsesWsUpstream;
+    private transport: ResponsesWsUpstream;
     private readonly history = new ResponsesWsHistory();
     private readonly budget = limitsReceiveBytes();
-    private active?: ResponsesWsResponse;
-    private busy = false;
+    private active?: ResponsesWsTurn;
+    private completedId?: string;
+    private acknowledgedId?: string;
 
     constructor(private readonly context: WsBridgeContext) {
-        this.transport = new ResponsesWsUpstream(context.log, undefined, context.instanceId, context.codec.allowStreamFlag === true);
+        this.transport = this.newTransport();
         context.log("info", "Responses socket connected (ACP request pipeline)");
+    }
+
+    private newTransport(): ResponsesWsUpstream {
+        return new ResponsesWsUpstream(this.context.log, this.budget, this.context.instanceId, this.context.codec.allowStreamFlag === true);
+    }
+
+    private finish(turn: ResponsesWsTurn): void {
+        if (this.active !== turn) return;
+        const res = turn.res;
+        if (res?.response) {
+            this.history.commit(turn.request, res.response, {
+                tailSig: computeTailSig(turn.request) ?? undefined,
+                continuedId: turn.delta?.id,
+                tail: turn.delta?.tail,
+            });
+            if (res.restoredOutputItems > 0) this.context.log("debug", `checkpoint restored ${res.restoredOutputItems} streamed output item(s) absent from terminal output`);
+        } else if (turn.terminal && (turn.codex || turn.prewarm)) {
+            this.history.clear();
+        }
+        if (turn.id === this.acknowledgedId) this.acknowledgedId = undefined;
+        if (turn.terminal === "response.completed") this.completedId = turn.id;
+        this.active = undefined;
+        // Retire this dispatch's pending fetches and retries. A completed WS
+        // exchange has already detached its abort listener and stays reusable.
+        if (turn.codex) turn.abort.abort();
+    }
+
+    private stop(reason: string): void {
+        const turn = this.active;
+        this.active = undefined;
+        turn?.res?.destroy();
+        turn?.abort.abort();
+        this.transport.close(reason);
+    }
+
+    private interrupt(frame: JsonObject): void {
+        const { peer } = this.context;
+        if (peer.readyState !== WebSocket.OPEN) return;
+        const id = typeof frame.response_id === "string" ? frame.response_id : "";
+        const turn = this.active;
+        const expected = turn ? turn.id : this.completedId;
+        if (id && this.acknowledgedId === id && id !== expected) return;
+        if (!id.trim() || id !== expected || frame.mode !== "discard_partial_items" || Object.keys(frame).length !== 3) {
+            peer.send(JSON.stringify({ type: "response.interrupt.failed", response_id: id }));
+            return;
+        }
+        if (turn) {
+            const output = turn.interruptedOutput();
+            this.stop("client-interrupt");
+            // Late reader cancellations or retries still own the old transport.
+            this.transport = this.newTransport();
+            if (output) this.history.commitInterrupted(turn.request, id, output, turn.delta);
+            else this.history.clear();
+        }
+        this.completedId = undefined;
+        this.acknowledgedId = id;
+        peer.send(JSON.stringify({ type: "response.interrupt.accepted", response_id: id }));
+        if (turn) peer.send(JSON.stringify({
+            type: "response.incomplete",
+            response: { id, object: "response", status: "incomplete", incomplete_details: { reason: "interrupted" }, output: [] },
+        }));
     }
 
     onMessage(data: Buffer, binary: boolean): void {
         const peer = this.context.peer;
+        const codex = this.context.codec.name === codexResponsesCodec.name;
         if (binary) { peer.close(1003, "Responses requires text frames"); return; }
-        if (this.busy) { this.context.log("warn", "client rejected reason=response-in-progress"); peer.send(errorFrame("response_in_progress", "Only one active response is supported", 409)); return; }
         // Each admission failure names its own branch on the wire AND in the log:
         // the old shared "invalid_request" / "Invalid or oversized" bucket (#2126)
         // hid whether the client sent an unsupported event, an unsupported
         // transport option (and which one), or hit the size cap.
         const refuse = (code: string, message: string, status: number): void => {
             this.context.log("warn", `client rejected reason=${code} detail=${message}`);
-            peer.send(errorFrame(code, message, status));
+            peer.send(JSON.stringify(errorFrame(code, message, status)));
         };
         let body: JsonObject;
         let wire = "";
@@ -808,6 +996,15 @@ export class ResponsesWsSession implements WsBridgeSession {
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
             const rawFrame: unknown = JSON.parse(data.toString());
+            if (codex && object(rawFrame) && rawFrame.type === "response.interrupt") {
+                this.interrupt(rawFrame);
+                return;
+            }
+            if (this.active) {
+                this.context.log("warn", "client rejected reason=response-in-progress");
+                peer.send(JSON.stringify(errorFrame("response_in_progress", "Only one active response is supported", 409)));
+                return;
+            }
             if (!object(rawFrame) || rawFrame.type !== "response.create") {
                 refuse("invalid_request", `expected a response.create frame, got ${describeEventType(rawFrame)}`, 400);
                 return;
@@ -862,13 +1059,21 @@ export class ResponsesWsSession implements WsBridgeSession {
             refuse("invalid_request", error instanceof SyntaxError ? "response.create frame is not valid JSON" : error instanceof Error ? error.message : "malformed response.create frame", 400);
             return;
         }
-        this.busy = true;
+        this.completedId = undefined;
+        const turn = new ResponsesWsTurn(body, deltaContinuation, codex, this.budget);
+        this.active = turn;
+        const transport = this.transport;
+        const signal = turn.abort.signal;
         const source = this.context.source;
         const handshakeHeaders: Record<string, string> = {};
         const connectionHeaders = connectionNamedHeaders(source.headers.connection);
         for (const [key, value] of Object.entries(source.headers)) {
             if (!UPSTREAM_HOP_HEADERS.has(key) && !connectionHeaders.has(key) && !key.startsWith("sec-websocket-") && key !== "content-encoding") handshakeHeaders[key] = Array.isArray(value) ? value.join(", ") : String(value);
         }
+        const req = new http.IncomingMessage(source.socket);
+        const res = new ResponsesWsResponse(req, peer, turn, () => this.finish(turn));
+        res.on("error", () => {});
+        turn.res = res;
         // Prewarm probes (empty input, generate:false) are transport-layer
         // noise, not conversation turns. Codex sends one on every new
         // connection and expects only a terminal event back. Routing them
@@ -877,69 +1082,33 @@ export class ResponsesWsSession implements WsBridgeSession {
         // kernel's ref sequence, shifting every later fold anchor; injecting
         // tools and compression prompts into a no-generation request is pure
         // byte inflation. Forward verbatim on the upstream transport.
-        if (Array.isArray(body.input) && body.input.length === 0 && body.generate === false) {
+        if (turn.prewarm) {
             void (async () => {
-                const sendFrame = (payload: string): void => { if (peer.readyState === WebSocket.OPEN) peer.send(payload); };
-                let sawTerminal = false;
+                let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
                 try {
-                    const response = await this.transport.fetch(this.context.upstreamUrl, { method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: JSON.stringify(body) });
-                    if (response.body === null) {
-                        const text = await response.text();
-                        if (!response.ok) {
-                            this.history.clear();
-                            sendFrame(text || errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
-                            return;
-                        }
-                        sendFrame(text);
-                        return;
-                    }
-                    const reader = response.body.getReader();
-                    const decoder = new TextDecoder();
-                    let buffer = "";
-                    for (;;) {
+                    const response = await transport.fetch(this.context.upstreamUrl, {
+                        method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: wire, signal,
+                    });
+                    res.statusCode = response.status;
+                    reader = response.body?.getReader();
+                    while (reader && this.active === turn && !res.terminal) {
                         const { done, value } = await reader.read();
-                        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-                        if (buffer.length > this.budget) throw new Error("Warmup output buffer limit exceeded");
-                        buffer = done ? finalizeSseLineEndings(buffer) : normalizeSseLineEndings(buffer);
-                        for (;;) {
-                            const index = buffer.indexOf("\n\n");
-                            if (index < 0) break;
-                            const block = buffer.slice(0, index);
-                            buffer = buffer.slice(index + 2);
-                            const payload = sseEventData(block);
-                            if (payload === null) continue;
-                            sendFrame(payload);
-                            let frame: unknown;
-                            try { frame = JSON.parse(payload); } catch { continue; }
-                            if (!object(frame)) continue;
-                            if (["response.completed", "response.failed", "response.incomplete", "error"].includes(String(frame.type))) {
-                                sawTerminal = true;
-                                // #3342: even a no-generation warmup must establish a usable
-                                // client checkpoint, so a later previous_response_id
-                                // continuation resolves instead of throwing not_found.
-                                if (frame.type === "response.completed" && object(frame.response)) this.history.commit(body, frame.response);
-                            }
-                        }
                         if (done) break;
+                        res.write(value);
                     }
-                    if (!sawTerminal) {
-                        this.history.clear();
-                        sendFrame(response.ok
-                            ? errorFrame("incomplete_response", "Warmup ended without a terminal event", 502)
-                            : errorFrame("probe_failed", "Warmup failed", response.status >= 400 ? response.status : 502));
-                    }
+                    res.end();
                 } catch {
-                    this.history.clear();
+                    if (this.active !== turn) return;
                     this.context.log("warn", "probe relay failed");
-                    sendFrame(errorFrame("invalid_request", "Probe relay failed", 502));
+                    res.fail("invalid_request", "Probe relay failed", 502);
                 } finally {
-                    this.active = undefined;
-                    this.busy = false;
+                    // A fallback SSE server can keep sending heartbeats after completion.
+                    void reader?.cancel().catch(() => {});
+                    this.finish(turn);
                 }
             })();
             return;
         }
-        const req = new http.IncomingMessage(source.socket);
         req.complete = true;
         req.method = "POST";
         req.url = source.url;
@@ -950,23 +1119,16 @@ export class ResponsesWsSession implements WsBridgeSession {
         }
         req.push(Buffer.from(wire));
         req.push(null);
-        const res = new ResponsesWsResponse(req, peer);
-        res.on("error", () => {});
-        this.active = res;
         // Install the WS-backed fetch as the request transport so the relay's
         // fetchWithTimeout lands here (lane routing, #3701).
-        void withFetchTransport((url, options) => this.transport.fetch(url, options), async () => {
+        void withFetchTransport(async (url, options) => {
+            signal.throwIfAborted();
+            return transport.fetch(url, { ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal });
+        }, async () => {
             try {
                 await this.context.dispatch(req, res);
-                if (res.response) {
-                    this.history.commit(body, res.response, {
-                        tailSig: computeTailSig(body) ?? undefined,
-                        continuedId: deltaContinuation?.id,
-                        tail: deltaContinuation?.tail,
-                    });
-                    if (res.restoredOutputItems > 0) this.context.log("debug", `checkpoint restored ${res.restoredOutputItems} streamed output item(s) absent from terminal output`);
-                }
             } catch (error) {
+                if (this.active !== turn) return;
                 if (error instanceof SnapshotAnchorFallbackError) {
                     // #4804: the anchored render could not verify the transcript
                     // seam — answer with the client's standard recovery (full
@@ -974,31 +1136,28 @@ export class ResponsesWsSession implements WsBridgeSession {
                     // re-anchors fresh. Never guess a view.
                     this.history.clear();
                     this.context.log("warn", `delta continuation rejected reason=${error.reason} — requesting full replay`);
-                    this.active?.destroy();
-                    if (peer.readyState === WebSocket.OPEN) peer.send(errorFrame("previous_response_not_found", "Send full input without previous_response_id", 400));
+                    res.fail("previous_response_not_found", "Send full input without previous_response_id", 400);
+                    res.destroy();
                     return;
                 }
                 this.context.log("warn", `exchange failed phase=dispatch terminal=${res.terminal}`);
                 if (!res.writableEnded) res.end();
             } finally {
-                this.active = undefined;
-                this.busy = false;
+                this.finish(turn);
             }
         });
     }
 
     onClose(code: number): void {
-        this.context.log("debug", `client closed phase=${this.busy ? "active" : "idle"} close_code=${code}`);
-        this.active?.destroy();
-        this.transport.close("client-close");
+        this.context.log("debug", `client closed phase=${this.active ? "active" : "idle"} close_code=${code}`);
+        this.stop("client-close");
         this.history.clear();
         this.context.log("debug", "client checkpoint reset reason=client-close");
     }
 
     shutdown(reason: string): void {
-        this.transport.close(reason);
+        this.stop(reason);
         this.history.clear();
-        this.active?.destroy();
     }
 }
 
