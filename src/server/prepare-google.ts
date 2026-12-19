@@ -15,7 +15,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
-import { checkedGoogleReplay, GoogleSignedBatchError, planGoogleSignedReplay, signedGemini, type GoogleSignedReplay } from "./google-signed-replay.js";
+import { checkedGoogleReplay, GoogleSignedBatchError, isGeminiModel, logSkippedGoogleReplay, planGoogleSignedReplay, signedGemini, type CheckedGoogleReplay, type ReplaySkip } from "./google-signed-replay.js";
 import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
@@ -50,15 +50,25 @@ import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decision
 import { egressAuthorityArmed, egressBlockLedgerFor, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
-function nativeReplayFor(parsed: GoogleRequestBody, model: string | undefined, session: Session, msgs: BiliMessage[], rendered?: BiliMessage[]): GoogleSignedReplay | undefined {
-    if (session.metadata.pluginAgent || session.metadata.egressAuthority || parsed[MSG_IDS_BODY_FIELD] !== undefined
-        || parsed.x_bili_env !== undefined || !session.state.blocks.some(b => b.active)
-        || !signedGemini(model, msgs) || egressPlaneGateOn()) return;
+function nativeReplayFor(
+    parsed: GoogleRequestBody, model: string | undefined, session: Session, msgs: BiliMessage[],
+    log: (level: string, msg: string) => void, rendered?: BiliMessage[], excluded?: ReplaySkip,
+): { replay?: CheckedGoogleReplay; skip?: ReplaySkip } {
+    const active = session.state.blocks.some(b => b.active);
+    const skipped = (skip: ReplaySkip) => active ? { skip } : {};
+    if (excluded) return skipped(excluded);
+    if (session.metadata.pluginAgent) return skipped("plugin");
+    if (session.metadata.egressAuthority) return skipped("authority");
+    if (parsed[MSG_IDS_BODY_FIELD] !== undefined) return skipped("msgids");
+    if (parsed.x_bili_env !== undefined) return skipped("envelope");
+    if (!signedGemini(model, msgs)) return skipped(isGeminiModel(model) ? "no-signed-group" : "model");
+    if (egressPlaneGateOn()) return skipped("egress");
     const snapshot = (rendered !== undefined && rendered !== msgs) || featureEnabled("snapshotRender");
     const base = rendered ?? (snapshot ? maybeSnapshotView(session, msgs, { sessionId: session.id }) : msgs);
-    const plan = snapshot && base === msgs ? undefined
+    // The loop may create its first block after prepare. Keep the wire check armed.
+    const plan = (snapshot && base === msgs) || !active ? undefined
         : planGoogleSignedReplay(model, parsed.contents, msgs, base, session.state, session.id, snapshot ? getStore() : undefined, "native");
-    return checkedGoogleReplay(parsed.contents, msgs, base, plan);
+    return { replay: checkedGoogleReplay(parsed.contents, msgs, base, plan, log) };
 }
 
 function appendGoogleNudge(contents: GoogleContent[], text: string, model?: string): GoogleContent[] {
@@ -133,7 +143,7 @@ export async function prepareGoogle(
     let systemInstruction: GoogleSystemInstruction | undefined = parsed.systemInstruction;
     let processedMessages: CoreMessage[] = [];
     let originalMessages: CoreMessage[] = [];
-    let signedReplay: GoogleSignedReplay | undefined;
+    let signedReplay: CheckedGoogleReplay | undefined;
     let judgeBaseline: readonly CoreMessage[] | undefined;
     let nudge: NudgeDecision | undefined;
     let nudgeOutcome: Prepared["nudgeOutcome"];
@@ -289,9 +299,9 @@ export async function prepareGoogle(
         // thoughtSignature — so only tokenCount + processTurn consume the
         // render view, unlike the openai/responses lanes' third consumer.)
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
-        const replay = !pluginMode && !isTitleGen && !zedLane && !env && incomingMsgIds === undefined
-            ? nativeReplayFor(parsed, model, session, msgs, renderMsgs)
-            : undefined;
+        const excluded = pluginMode ? "plugin" : isTitleGen ? "title" : zedLane ? "zed"
+            : env ? "envelope" : incomingMsgIds !== undefined ? "msgids" : undefined;
+        const { replay, skip } = nativeReplayFor(parsed, model, session, msgs, log, renderMsgs, excluded);
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
@@ -485,8 +495,9 @@ export async function prepareGoogle(
         // system is assembled below, so the recorded system row is the
         // lane's OUTBOUND system.
         const laneCoreForRecord = egressMessages;
-        const outbound = replay?.apply(egressMessages, turn.state) ?? egressMessages;
-        rebuiltContents = coreToGoogle(outbound, { model });
+        const encoded = replay?.encode(egressMessages, turn.state, rows => ({ contents: coreToGoogle(rows, { model }) }));
+        const outbound = encoded?.messages ?? egressMessages;
+        rebuiltContents = encoded?.body.contents ?? coreToGoogle(outbound, { model });
         signedReplay = replay;
 
         // ONLY the static compress prompt joins the client's system text — the
@@ -546,6 +557,7 @@ export async function prepareGoogle(
                 }
             }
         }
+        if (skip) logSkippedGoogleReplay(skip, parsed.contents, rebuiltContents, log);
         if (signedReplay && outbound !== egressMessages) processedMessages = outbound;
         if (injectTools) {
             toolsOut = injectGoogleTool(parsed.tools, [...(absorbActive ? [absorbTools.google] : []), ...(rulesActive ? [RULE_TOOL_GOOGLE] : []), ...(ccrEnabled(session) ? [retrieveToolsFor(retrieveToolName(session)).google] : []), ...(imageRescaleToolArmed(session) ? [READ_ORIGINAL_IMAGE_TOOL_GOOGLE] : []), ...(blockOpsActive ? blockOps.google : [])], surface?.toolPrompts, ccrEnabled(session), externalSummaryEnabled(config));
@@ -676,11 +688,13 @@ export function prepareGoogleCountTokens(
         const { msgs } = googleToCore(parsed);
         // Isolate both render telemetry and lazy content-store initialization.
         const preview = { ...session, metadata: { ...session.metadata } };
-        const replay = nativeReplayFor(parsed, model, preview, msgs);
+        const { replay, skip } = nativeReplayFor(parsed, model, preview, msgs, log);
         const turn = core.processTurn({ messages: replay?.base ?? msgs, state: preview.state, config: ccrLoopConfig(preview, config), tokenCount: usageGradeInputBaseline(preview), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(preview) });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
-        const outbound = replay?.apply(stripped, turn.state) ?? stripped;
-        const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(outbound, { model }) };
+        const encoded = replay?.encode(stripped, turn.state, rows => ({ contents: coreToGoogle(rows, { model }) }));
+        const outbound = encoded?.messages ?? stripped;
+        const rebuilt: GoogleRequestBody = { ...parsed, contents: encoded?.body.contents ?? coreToGoogle(outbound, { model }) };
+        if (skip) logSkippedGoogleReplay(skip, parsed.contents, rebuilt.contents, log);
         log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${outbound.length} msgs`);
         return {
             body: JSON.stringify(rebuilt),

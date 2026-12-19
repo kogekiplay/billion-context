@@ -6,7 +6,7 @@ import { googleToCore, type GooglePart, type GoogleRequestBody } from "acp-kerne
 import { loadOptions } from "../src/config.ts";
 import { createGoogleAdapter } from "../src/loop/adapter-google.ts";
 import { _setStoreForTest, SessionStore } from "../src/persist.ts";
-import { GoogleSignedBatchError, planGoogleSignedReplay, type GoogleSignedReplay } from "../src/server/google-signed-replay.ts";
+import { GoogleSignedBatchError, planGoogleSignedReplay, type CheckedGoogleReplay, type GoogleSignedReplay } from "../src/server/google-signed-replay.ts";
 import { prepareGoogle, prepareGoogleCountTokens } from "../src/server/prepare-google.ts";
 import { createSession } from "../src/session.ts";
 
@@ -203,3 +203,138 @@ for (const reason of ["duplicate coverage", "retired owner", "byte budget"]) {
         });
     }
 }
+
+function regroup(f: ReturnType<typeof fixture>) {
+    const [, { parts: calls }, { parts: results }] = f.body.contents;
+    results.reverse();
+    f.body.contents.splice(1, 2, { role: "", parts: calls.slice(0, 1) }, { parts: calls.slice(1) },
+        { role: "tool", parts: results.slice(0, 1) }, { role: "", parts: results.slice(1, 2) },
+        { role: "function", parts: results.slice(2) });
+}
+
+for (const mode of ["empty", "omitted", "split calls", "split results", "reversed", "both", "paired"]) {
+    test(`native ${mode}: explicit IDs preserve wire order through count, generate and re-encode`, async () => {
+        const f = fixture(3, "", "visible");
+        const [, calls, results] = f.body.contents;
+        if (mode === "empty") calls.role = results.role = "";
+        if (mode === "omitted") { delete calls.role; delete results.role; }
+        if (mode === "split calls") f.body.contents.splice(2, 0, { role: "model", parts: calls.parts.splice(1) });
+        if (mode === "split results") f.body.contents.splice(3, 0, { parts: results.parts.splice(1) });
+        if (mode === "reversed") results.parts.reverse();
+        if (mode === "both" || mode === "paired") regroup(f);
+        if (mode === "paired") {
+            calls.parts[0].thoughtSignature = "kept+/=";
+            f.body.contents[2].parts[1].thoughtSignature = "independent";
+            const rows = googleToCore(f.body).msgs;
+            const ids = rows.filter(m => m.toolCallId === "current-0").map(m => m.id);
+            f.session.state.blocks = [{ ...f.blocks[0], directMessageIds: ids, effectiveMessageIds: ids }];
+        }
+        const input = structuredClone(f.body);
+        const expected = JSON.stringify(tools(input).flatMap(c => c.parts));
+        const counted = f.count();
+        const prepared = await f.generate();
+        const replay = (prepared.google as { signedReplay: CheckedGoogleReplay }).signedReplay;
+        const turn = f.core.processTurn({ messages: replay.base, state: f.session.state, config, tokenCount: 0, renderTags: "text-only" });
+        const adapter = createGoogleAdapter({}, undefined, undefined, model);
+        let builds = 0;
+        const retry = replay.encode(turn.messages, turn.state, rows => {
+            builds++;
+            return adapter.buildRequest(rows, "", {}) as GoogleRequestBody;
+        });
+        assert.equal(builds, 1);
+        for (const body of [JSON.parse(String(counted.body)), JSON.parse(String(prepared.body)), retry.body]) {
+            const groups = tools(body);
+            assert.deepEqual(groups.map(c => c.role), ["model", "user"]);
+            assert.equal(JSON.stringify(groups.flatMap(c => c.parts)), expected);
+        }
+        assert.deepEqual(f.body, input);
+    });
+}
+
+test("native grouping rejects role conflicts, mixed parts, ambiguous matches and forbidden coverage", async () => {
+    for (const mode of ["user call", "model result", "space", "mixed call", "mixed result", "image", "sentinel", "retired", "duplicate", "name", "reused", "missing"]) {
+        const f = fixture(3, "", "visible");
+        regroup(f);
+        const [, head, tail, first, second, last] = f.body.contents;
+        if (mode === "user call") tail.role = "user";
+        if (mode === "model result") last.role = "model";
+        if (mode === "space") head.role = " ";
+        if (mode === "mixed call") head.parts.unshift({ thought: true, text: "thought", thoughtSignature: "other" });
+        if (mode === "mixed result") second.parts.push({ text: "text" });
+        if (mode === "sentinel") tail.parts[0].thoughtSignature = "skip_thought_signature_validator";
+        if (mode === "image") first.parts[0].functionResponse!.parts = [{ inlineData: { mimeType: "image/png", data: "QQ==" } }];
+        if (mode === "retired") f.blocks[0].retired = true;
+        if (mode === "duplicate") last.parts[0].functionResponse!.id = second.parts[0].functionResponse!.id;
+        if (mode === "name") first.parts[0].functionResponse!.name = "other";
+        if (mode === "reused") f.body.contents.push(head, last);
+        if (mode === "missing") delete tail.parts[0].functionCall!.id;
+        const { msgs } = googleToCore(f.body);
+        assert.equal(planGoogleSignedReplay(model, f.body.contents, msgs, msgs, f.session.state, f.session.id, undefined, "native"), undefined, mode);
+        if (["duplicate", "reused", "missing"].includes(mode)) continue;
+        assert.throws(f.count, GoogleSignedBatchError, mode);
+        await assert.rejects(f.generate(), GoogleSignedBatchError, mode);
+    }
+});
+
+test("the wire check sees only the first call of a real model content, independently of planning or wire indices", async () => {
+    const f = fixture(3, "", "visible");
+    regroup(f);
+    f.session.state.blocks = [];
+    const prepared = await f.generate();
+    const replay = (prepared.google as { signedReplay: CheckedGoogleReplay }).signedReplay;
+    const shifted = replay.base.filter(m => m.toolCallId !== "current-0").map(m => ({ ...m, wireIndex: 90 }));
+    const adapter = createGoogleAdapter({}, undefined, undefined, model);
+    const build = () => adapter.buildRequest(shifted, "", {}) as GoogleRequestBody;
+    assert.throws(() => replay.encode(replay.base, f.session.state, build), GoogleSignedBatchError);
+    assert.throws(() => replay.apply(shifted, f.session.state), GoogleSignedBatchError);
+    const preceding = pair("other").call;
+    const body = build();
+    body.contents.find(c => c.role === "model")!.parts.unshift({ ...preceding, thoughtSignature: "separate" });
+    assert.equal(replay.encode(shifted, f.session.state, () => body).body, body);
+});
+
+test("debug counts distinguish unproven unsigned groups, proven splits and skipped lanes without payload fields", async () => {
+    for (const mode of ["ok", "missing", "retired", "no-signed-group", "plugin", "msgids", "model", "authority", "title"]) {
+        const f = fixture(2, "", "visible");
+        const debug: string[] = [];
+        const log = (level: string, message: string) => {
+            if (!message.startsWith("[google-signed-replay]")) return;
+            assert.equal(level, "debug");
+            debug.push(message);
+        };
+        f.body.contents[1].role = "";
+        delete f.body.contents[2].role;
+        if (mode === "missing") delete f.body.contents[2].parts[0].functionResponse!.id;
+        if (mode === "retired") f.blocks[0].retired = true;
+        if (mode === "no-signed-group") delete f.body.contents[1].parts[0].thoughtSignature;
+        if (mode === "plugin") f.session.metadata.pluginAgent = "synthetic";
+        if (mode === "msgids") f.body.biliMsgIds = null;
+        if (mode === "authority") f.session.metadata.egressAuthority = true;
+        if (mode === "title") f.body.generationConfig = { maxOutputTokens: 100 };
+        const target = mode === "model" ? "unknown" : "gemini-4-neon-xhigh";
+        const count = () => prepareGoogleCountTokens(f.body, f.core, config, log, f.session, target);
+        const generate = () => prepareGoogle(f.body, loadOptions(), f.core, config, defaultPrompts, {}, log, f.session,
+            mode === "plugin", 150_000, target, true, false, "https://example.invalid", { headers: {} } as IncomingMessage);
+        if (mode === "retired") {
+            assert.throws(count, GoogleSignedBatchError);
+            await assert.rejects(generate(), GoogleSignedBatchError);
+        } else {
+            if (mode !== "title") count();
+            await generate();
+        }
+        assert.equal(debug.length, mode === "title" ? 1 : 2);
+        for (const line of debug) {
+            assert.doesNotMatch(line, /synthetic|current|visible|update_steps|unknown|padding|old summary/);
+            assert.match(line, /implicitRoles=2/);
+            assert.match(line, mode === "missing" ? /missingResponseIds=1/ : /missingResponseIds=0/);
+            if (["ok", "missing", "retired"].includes(mode)) {
+                const restored = mode === "ok" ? 1 : 0;
+                const blocked = mode === "retired" ? 1 : 0;
+                assert.ok(line.includes(`candidates=1 restoredPairs=${restored} unsignedFirst=${blocked} unsignedGroups=${1 - restored}`), line);
+            } else {
+                assert.ok(line.includes("skip=" + mode), line);
+                assert.match(line, /unsignedGroups=1/);
+            }
+        }
+    }
+});

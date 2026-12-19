@@ -9,7 +9,7 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import { type CompressionCore, type Config, type CoreMessage, buildBlockOpsSystemPrompt, defaultCountTokens, defaultPrompts, resolveOutputSteeringConfig } from "acp-kernel";
-import { type BiliMessage } from "acp-kernel/wire";
+import { type BiliMessage, type GoogleRequestBody } from "acp-kernel/wire";
 import { absorbToolName, applyAbsorbView } from "../absorb.js";
 import { APIG_RESIGN_SCHEME, resignApig } from "../apig-resign.js";
 import { noteSuccessfulForward } from "../cache-keepalive.js";
@@ -76,7 +76,7 @@ import { estimateWireOverhead, outputBudgetField, readOutputBudget, writeOutputB
 import { buildForwardHeaders, connectionNamedHeaders, RESPONSE_ONLY_STRIP_HEADERS, safeSessionId, UPSTREAM_HOP_HEADERS } from "./headers.js";
 import { bodyDumpEnabled, logDumpFailure } from "./observability.js";
 import { rejectionDiagnosticSuffix } from "./rejection-diagnostics.js";
-import type { GoogleSignedReplay } from "./google-signed-replay.js";
+import type { CheckedGoogleReplay } from "./google-signed-replay.js";
 import { effectiveAbsorbBlock, effectiveBlockOpsEnabled } from "./prepare-responses.js";
 import { awaitDrain, bufferStreamIfFits, bufferToStream, dumpStreamToFile, pipeThrough, readStreamToBuffer } from "./stream-io.js";
 import { buildForwardTarget, measuredBreakdownClause, measuredOutbound, outboundPayloadBreakdown, registerRequestAbort, beginStreamKeepalive, effectiveTokenCount, googlePathKind, imageBillingFor, imageTokenCapFor, inboundResignCredential, outboundContextEstimates, resolveUpstream, stripKernelSummaries, usageGradeInputBaseline, DOOMED_PROBE_ABSOLUTE_BYTES, DOOMED_PROBE_BYTES_PER_TOKEN, type Prepared } from "../server.js";
@@ -2726,13 +2726,14 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             // by each fold. The loop reads this through `ctx.separatorSlots` so the
             // continuity judge sees the same producer record prepare sees.
             let loopSeparatorSlots: readonly SeparatorSlot[] = [];
-            const google: { model?: string; signedReplay?: GoogleSignedReplay } | undefined = prepared.protocol === "google" ? prepared.google : undefined;
+            const google: { model?: string; signedReplay?: CheckedGoogleReplay } | undefined = prepared.protocol === "google" ? prepared.google : undefined;
             const replay = google?.signedReplay;
             if (replay) {
                 // A refresh failure is swallowed by the loop. Check at encode
                 // time so a confirmed split cannot fall back to a stale view.
                 const build = adapter.buildRequest.bind(adapter);
-                adapter.buildRequest = (messages, system, body) => build(replay.apply(messages, prepared.session.state), system, body);
+                adapter.buildRequest = (messages, system, body) => replay.encode(messages, prepared.session.state,
+                    rows => build(rows, system, body) as GoogleRequestBody).body;
             }
             const refreshFolded = async (current: CoreMessage[]): Promise<CoreMessage[]> => {
                 return withSessionLock(prepared.session, async () => {
