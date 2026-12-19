@@ -137,7 +137,10 @@ function originalBatch(contents: GoogleContent[], source: BiliMessage[], start: 
     if (wire === undefined) return;
     const model = contents[wire];
     const user = contents[wire + 1];
-    if (model?.role !== "model" || user?.role !== "user") return;
+    if (model?.role !== "model" || !Array.isArray(user?.parts)) return;
+    // googleToCore derives the tool role from functionResponse. Replay still
+    // requires every part below to be an explicitly paired response.
+    if (user.role !== undefined && user.role !== "user" && user.role !== "function" && user.role !== "tool") return;
     const parts = proofOnly ? model.parts.filter(p => p.functionCall) : model.parts;
     const answers = proofOnly ? user.parts.filter(p => p.functionResponse) : user.parts;
     const n = parts.length;

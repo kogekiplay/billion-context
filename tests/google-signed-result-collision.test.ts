@@ -98,6 +98,50 @@ for (const n of [2, 3]) {
     }
 }
 
+for (const role of [undefined, "function", "tool"]) {
+    test(`native response role ${role ?? "omitted"}: restore the exact same signed batch as user`, async () => {
+        const f = fixture(3);
+        const expected = structuredClone(tools(f.body));
+        if (role === undefined) delete f.body.contents[2].role;
+        else f.body.contents[2].role = role;
+        const input = structuredClone(f.body);
+        assert.deepEqual(googleToCore(f.body).msgs, f.msgs);
+        const count = f.count();
+        const prepared = await f.generate();
+        for (const p of [count, prepared]) assert.deepEqual(tools(JSON.parse(String(p.body))), expected);
+        const replay = (prepared.google as { signedReplay: GoogleSignedReplay }).signedReplay;
+        const turn = f.core.processTurn({ messages: replay.base, state: f.session.state, config, tokenCount: 0, renderTags: "text-only" });
+        const adapter = createGoogleAdapter({}, undefined, undefined, model);
+        assert.deepEqual(tools(adapter.buildRequest(replay.apply(turn.messages, turn.state), "", {}) as GoogleRequestBody), expected);
+        assert.deepEqual(f.body, input);
+    });
+}
+
+test("contradictory roles and mixed response groups cannot authorize replay", () => {
+    for (const role of ["model", "system", "assistant", "unknown", "function"]) {
+        const f = fixture(2);
+        f.body.contents[2].role = role;
+        if (role === "function") f.body.contents[2].parts.push({ text: "extra" });
+        const { msgs } = googleToCore(f.body);
+        assert.equal(planGoogleSignedReplay(model, f.body.contents, msgs, msgs, f.session.state, f.session.id, undefined, "native"), undefined);
+        if (role === "function") assert.throws(f.count, GoogleSignedBatchError);
+    }
+});
+
+test("response role normalization does not bypass transport proof or retired coverage", async () => {
+    const unpaired = fixture(2);
+    delete unpaired.body.contents[2].role;
+    delete unpaired.body.contents[2].parts[0].functionResponse!.id;
+    for (const p of [unpaired.count(), await unpaired.generate()]) {
+        assert.equal(tools(JSON.parse(String(p.body)))[0].parts.length, 1);
+    }
+    const retired = fixture(2);
+    retired.body.contents[2].role = "function";
+    retired.blocks[0].retired = true;
+    assert.throws(retired.count, GoogleSignedBatchError);
+    await assert.rejects(retired.generate(), GoogleSignedBatchError);
+});
+
 test("latched result clipping preserves the survivor and its full raw response across all outbound paths", async () => {
     const f = fixture(3, "", "output ".repeat(1200));
     const expected = structuredClone(tools(f.body));
