@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import type { IncomingMessage } from "node:http";
-import { test } from "node:test";
+import { once } from "node:events";
+import { createServer, type IncomingMessage, type RequestListener } from "node:http";
+import { test, type TestContext } from "node:test";
 import { createCore, createInitialState, defaultConfig, defaultPrompts, type CompressionBlock } from "acp-kernel";
 import { googleToCore, type GooglePart, type GoogleRequestBody } from "acp-kernel/wire";
 import { loadOptions } from "../src/config.ts";
 import { createGoogleAdapter } from "../src/loop/adapter-google.ts";
 import { _setStoreForTest, SessionStore } from "../src/persist.ts";
-import { GoogleSignedBatchError, planGoogleSignedReplay, type CheckedGoogleReplay, type GoogleSignedReplay } from "../src/server/google-signed-replay.ts";
+import { checkedGoogleReplay, GoogleSignedBatchError, planGoogleSignedReplay, type CheckedGoogleReplay, type GoogleSignedReplay } from "../src/server/google-signed-replay.ts";
 import { prepareGoogle, prepareGoogleCountTokens } from "../src/server/prepare-google.ts";
-import { createSession } from "../src/session.ts";
+import { _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { startServer } from "../src/server.ts";
+import { createSession, getSession } from "../src/session.ts";
+import { buildProxyFailureResponse } from "../src/upstream-fail.ts";
 
 process.env.BILI_ROLLOUT_SNAPSHOT_RENDER = "0";
 process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
@@ -336,5 +340,225 @@ test("debug counts distinguish unproven unsigned groups, proven splits and skipp
                 assert.match(line, /unsignedGroups=1/);
             }
         }
+    }
+});
+
+test("only a real Google signed batch refusal disables HTTP retry", () => {
+    const error = new GoogleSignedBatchError();
+    const fake = Object.assign(new Error(error.message), { name: error.name });
+    assert.equal(buildProxyFailureResponse(String(error), fake).status, 502);
+    const failure = buildProxyFailureResponse("unrelated text", error);
+    assert.equal(failure.status, 400);
+    assert.equal(failure.headers["x-bili-retryable"], "false");
+    assert.equal(failure.headers["retry-after"], undefined);
+    assert.equal(JSON.parse(failure.body).retryable, false);
+    assert.doesNotMatch(failure.body, /unrelated text|blocked=/);
+});
+
+async function googleProxy(t: TestContext, handler: RequestListener) {
+    setRegistryForTest({});
+    const upstream = createServer(handler);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    t.after(() => upstream.close());
+    const origin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
+    const proxy = await startServer({
+        ...loadOptions(), host: "127.0.0.1", port: 0, sessionHeader: "x-acp-session", upstream: origin,
+        routes: { [origin]: { models: { "gemini-test": { context: 150_000 } } } },
+        kernelConfig: config, modelContextLimit: 150_000, autoUpdate: false, autoRestartOnUpdate: false,
+        advisoryCheck: false, releaseNotesCheck: false, log: false, mitm: { enabled: false, domains: [] },
+    });
+    if (!proxy.listening) await once(proxy, "listening");
+    t.after(() => proxy.close());
+    const port = (proxy.address() as { port: number }).port;
+    return { origin, url: `http://127.0.0.1:${port}/bili/${origin}` };
+}
+
+test("Google proxy returns a deterministic 400 before any request reaches the upstream", async t => {
+    let attempts = 0;
+    const { origin, url } = await googleProxy(t, (_req, res) => {
+        attempts++;
+        res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    });
+    const f = fixture(2);
+    f.blocks[0].retired = true;
+    const session = getSession("google-nonretry", { protocol: "google", upstreamOrigin: origin });
+    session.state = f.session.state;
+    const res = await fetch(`${url}/v1beta/models/gemini-test:generateContent`, {
+        method: "POST", headers: { "content-type": "application/json", "x-acp-session": session.id },
+        body: JSON.stringify(f.body),
+    });
+    const body = await res.text();
+    assert.equal(res.status, 400, body);
+    assert.equal(res.headers.get("x-bili-retryable"), "false");
+    assert.match(JSON.parse(body).detail, /GOOGLE_SIGNED_BATCH_SPLIT/);
+    assert.doesNotMatch(body, /synthetic|nonretry|current-|update_steps|old summary|blocked=/);
+    assert.equal(attempts, 0);
+});
+
+test("blocked diagnostics count only fixed role buckets, never wire strings or successful turns", () => {
+    for (const [role, bucket] of [
+        ["assistant", "assistant"], ["MODEL", "upper"], ["private-role".repeat(5000), "other"], [null, "null"],
+        ["model", "model"], ["", "empty"], [undefined, "empty"],
+    ] as const) {
+        const f = fixture(2);
+        Object.assign(f.body.contents[1], { role });
+        f.body.contents[2].role = "function";
+        f.blocks[0].retired = true;
+        const lines: string[] = [];
+        const log = (level: string, line: string) => { if (level === "debug" && line.includes(" blocked=")) lines.push(line); };
+        const count = () => prepareGoogleCountTokens(f.body, f.core, config, log, f.session, model);
+        assert.throws(count, GoogleSignedBatchError);
+        assert.equal(lines.length, 1);
+        assert.ok(lines[0].length < 2048);
+        assert.doesNotMatch(lines[0], /private-role|current-|synthetic|update_steps|old summary|padding|MODEL/);
+        const diag = JSON.parse(lines[0].split(" blocked=")[1]);
+        assert.deepEqual(diag.fc, { [bucket]: 2 });
+        assert.deepEqual(diag.fr, { function: 2 });
+        assert.equal(diag.planned, 0);
+        assert.equal(diag.insertedPairs, 0);
+        assert.deepEqual(diag.rejected, ["model", "empty"].includes(bucket) ? { coverageVeto: 1 } : { sourceRole: 1 });
+        f.body.contents[1].role = "model";
+        f.blocks[0].retired = false;
+        assert.deepEqual(tools(JSON.parse(String(count().body))).map(c => c.parts.length), [2, 2]);
+        assert.equal(lines.length, 1);
+    }
+});
+
+test("blocked diagnostics separate planning from per-encode rejections, including retries", () => {
+    for (const reason of ["sourceShape", "sourceIdentity", "sourceReference", "byteBudget", "snapshotRejected",
+        "viewSummary", "viewCoverage", "viewAdjacent", "viewOrder", "viewIdentity", "viewReference", "viewLatch"]) {
+        const f = fixture(3, reason === "byteBudget" ? "x".repeat(300_000) : "", "private-result");
+        const { msgs } = googleToCore(f.body);
+        if (reason === "sourceShape") f.body.contents[1].parts[0].extra = "private-shape";
+        if (reason === "sourceIdentity") f.body.contents[2].parts[1].functionResponse!.name = "private-name";
+        if (reason === "sourceReference") f.body.contents[1].parts[0] = structuredClone(f.body.contents[1].parts[0]);
+        const snapshot = reason === "snapshotRejected" ? {
+            unifiedTailSeqs: () => null, unifiedMessageIdRows: () => null, unifiedMessageContentByIds: () => null,
+        } : undefined;
+        const plan = planGoogleSignedReplay(model, f.body.contents, msgs, msgs, f.session.state, f.session.id, snapshot, "native");
+        const lines: string[] = [];
+        const replay = checkedGoogleReplay(f.body.contents, msgs, msgs, plan, (_, line) => lines.push(line));
+        const turn = f.core.processTurn({ messages: msgs, state: f.session.state, config, tokenCount: 0, renderTags: "text-only" });
+        const view = turn.messages.filter(m => reason !== "viewSummary" || m.role !== "system");
+        const call = view.findIndex(m => m.contentType === "tool-call");
+        if (reason === "viewCoverage") turn.state.blocks[0].retired = true;
+        if (reason === "viewAdjacent") view.splice(call, 0, { id: "extra", role: "assistant", contentType: "text", text: "extra" });
+        if (reason === "viewOrder") view.splice(call + 1, 0, { id: "extra", role: "user", contentType: "text", text: "gap" });
+        if (reason === "viewIdentity") view.splice(call, 0, view[call]);
+        if (reason === "viewReference" || reason === "viewLatch") {
+            const result = view.findIndex(m => m.contentType === "tool-result");
+            view[result] = { ...view[result], text: "private-clip" };
+            if (reason === "viewReference") delete turn.state.messageRefs.byRaw[view[result].id];
+        }
+        for (let i = 0; i < 2; i++) assert.throws(() => replay.apply(view, turn.state), GoogleSignedBatchError, reason);
+        assert.equal(lines.length, 2);
+        assert.equal(lines[0], lines[1]);
+        assert.doesNotMatch(lines[0], /private|current-|synthetic|update_steps|old summary/);
+        const diag = JSON.parse(lines[0].split(" blocked=")[1]);
+        assert.deepEqual(diag.rejected, { [reason]: 1 }, reason);
+        assert.equal(diag.planned, reason.startsWith("view") ? 1 : 0);
+        assert.equal(diag.expectedPairs, reason.startsWith("view") ? 2 : 0);
+        assert.equal(diag.insertedPairs, 0);
+    }
+});
+
+test("a failing diagnostic sink cannot turn a confirmed split into passthrough", () => {
+    const f = fixture(2);
+    f.blocks[0].retired = true;
+    const log = (_level: string, line: string) => { if (line.includes(" blocked=")) throw new Error("sink failure"); };
+    assert.throws(() => prepareGoogleCountTokens(f.body, f.core, config, log, f.session, model), GoogleSignedBatchError);
+});
+
+test("only unwrapped v1internal accepts model responses through count, generation and the live second round", async t => {
+    const sent: { model: string; request: GoogleRequestBody }[] = [];
+    let round = 0;
+    const { origin, url } = await googleProxy(t, (req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+            sent.push(JSON.parse(Buffer.concat(chunks).toString()));
+            if (req.url?.includes(":countTokens")) {
+                res.writeHead(200, { "content-type": "application/json" }).end('{"totalTokens":123}');
+                return;
+            }
+            const part = ++round === 1 ? { functionCall: { name: "acp_status", args: {} } } : { text: "finished" };
+            const response = { candidates: [{ index: 0, content: { role: "model", parts: [part] }, finishReason: "STOP" }] };
+            res.writeHead(200, { "content-type": "text/event-stream" }).end(`data: ${JSON.stringify({ response })}\n\n`);
+        });
+    });
+    const f = fixture(3, "", "private-result");
+    const expected = structuredClone(tools(f.body));
+    f.body.contents[2].role = "model";
+    const post = (path: string, body: unknown, id: string) => {
+        const session = getSession(id, { protocol: "google", upstreamOrigin: origin });
+        session.state = structuredClone(f.session.state);
+        return fetch(url + path, {
+            method: "POST", headers: { "content-type": "application/json", "x-acp-session": id, "x-cloud-code": "true" },
+            body: JSON.stringify(body),
+        });
+    };
+    const envelope = { model: "gemini-test", requestType: "agent", request: f.body };
+    for (const method of ["countTokens", "generateContent"]) {
+        const spoof = { ...f.body, ...envelope, cloudCode: true, v1Meta: {}, userAgent: "antigravity" };
+        const denied = await post("/v1beta/models/gemini-test:" + method, spoof, "ordinary-" + method);
+        assert.equal(denied.status, 400);
+        assert.equal(denied.headers.get("x-bili-retryable"), "false");
+        assert.doesNotMatch(await denied.text(), /current-|synthetic|private-result|update_steps|blocked=/);
+    }
+    assert.equal(sent.length, 0);
+    const count = await post("/v1internal:countTokens", envelope, "cloud-count");
+    assert.equal(count.status, 200);
+    await count.text();
+    assert.equal(sent.length, 1);
+    const generation = await post("/v1internal:streamGenerateContent?alt=sse", envelope, "cloud-generate");
+    assert.equal(generation.status, 200);
+    assert.match(await generation.text(), /finished/);
+    assert.equal(round, 2);
+    assert.equal(sent.length, 3);
+    for (const { model: target, request } of sent) {
+        assert.equal(target, envelope.model);
+        assert.equal(JSON.stringify(tools(request).slice(0, 2)), JSON.stringify(expected));
+        assert.doesNotMatch(JSON.stringify(request), /cloudCode|v1Meta|google-signed-replay/);
+    }
+});
+
+test("CloudCode model responses still require explicit model calls, pure parts and authorized coverage", async () => {
+    for (const mode of ["valid", "implicit", "split", "empty", "mixed", "mismatch", "duplicate", "missing", "retired", "budget"]) {
+        const f = fixture(2, mode === "budget" ? "x".repeat(300_000) : "");
+        const [, calls, answers] = f.body.contents;
+        answers.role = "model";
+        if (mode === "implicit") delete calls.role;
+        if (mode === "split") f.body.contents.splice(2, 0, { parts: calls.parts.splice(1) });
+        if (mode === "empty") calls.role = "";
+        if (mode === "mixed") answers.parts.push({ text: "private-mixed" });
+        if (mode === "mismatch") answers.parts[1].functionResponse!.name = "private-tool";
+        if (mode === "duplicate") answers.parts[1].functionResponse!.id = answers.parts[0].functionResponse!.id;
+        if (mode === "missing") delete answers.parts[0].functionResponse!.id;
+        if (mode === "retired") f.blocks[0].retired = true;
+        const input = structuredClone(f.body);
+        const { msgs } = googleToCore(f.body);
+        const plan = planGoogleSignedReplay(model, f.body.contents, msgs, msgs, f.session.state, f.session.id, undefined, "native", true);
+        assert.equal(!!plan, mode === "valid", mode);
+        if (mode === "duplicate") continue;
+        const lines: string[] = [];
+        const log = (_level: string, line: string) => { if (line.startsWith("[google-signed-replay]")) lines.push(line); };
+        const count = () => prepareGoogleCountTokens(f.body, f.core, config, log, f.session, model, true);
+        const generate = () => prepareGoogle(f.body, loadOptions(), f.core, config, defaultPrompts, {}, log, f.session, false,
+            150_000, model, true, false, "https://example.invalid", { headers: {} } as IncomingMessage, undefined, true);
+        if (mode === "valid" || mode === "missing") {
+            for (const p of [count(), await generate()]) {
+                const groups = tools(JSON.parse(String(p.body)));
+                assert.deepEqual(groups.map(c => c.role), ["model", "user"]);
+                if (mode === "valid") assert.equal(JSON.stringify(groups.map(c => c.parts)), JSON.stringify([calls.parts, answers.parts]));
+                else assert.deepEqual(groups.map(c => c.parts), [[calls.parts[1]], [answers.parts[1]]]);
+            }
+        } else {
+            assert.throws(count, GoogleSignedBatchError, mode);
+            await assert.rejects(generate(), GoogleSignedBatchError, mode);
+        }
+        assert.equal(lines.length, 2);
+        assert.doesNotMatch(lines.join(" "), /private-|current-|synthetic|update_steps|old summary|padding/);
+        assert.deepEqual(f.body, input);
     }
 });

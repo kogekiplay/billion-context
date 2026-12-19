@@ -52,7 +52,7 @@ import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
 function nativeReplayFor(
     parsed: GoogleRequestBody, model: string | undefined, session: Session, msgs: BiliMessage[],
-    log: (level: string, msg: string) => void, rendered?: BiliMessage[], excluded?: ReplaySkip,
+    log: (level: string, msg: string) => void, cloudCode: boolean, rendered?: BiliMessage[], excluded?: ReplaySkip,
 ): { replay?: CheckedGoogleReplay; skip?: ReplaySkip } {
     const active = session.state.blocks.some(b => b.active);
     const skipped = (skip: ReplaySkip) => active ? { skip } : {};
@@ -67,7 +67,7 @@ function nativeReplayFor(
     const base = rendered ?? (snapshot ? maybeSnapshotView(session, msgs, { sessionId: session.id }) : msgs);
     // The loop may create its first block after prepare. Keep the wire check armed.
     const plan = (snapshot && base === msgs) || !active ? undefined
-        : planGoogleSignedReplay(model, parsed.contents, msgs, base, session.state, session.id, snapshot ? getStore() : undefined, "native");
+        : planGoogleSignedReplay(model, parsed.contents, msgs, base, session.state, session.id, snapshot ? getStore() : undefined, "native", cloudCode);
     return { replay: checkedGoogleReplay(parsed.contents, msgs, base, plan, log) };
 }
 
@@ -116,6 +116,7 @@ export async function prepareGoogle(
     upstreamOrigin: string,
     req: http.IncomingMessage,
     decide?: DecideConfig,
+    cloudCode = false,
 ): Promise<Prepared> {
     const sessionId = session.id;
     ++session.stats.requests;
@@ -301,7 +302,7 @@ export async function prepareGoogle(
         let renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
         const excluded = pluginMode ? "plugin" : isTitleGen ? "title" : zedLane ? "zed"
             : env ? "envelope" : incomingMsgIds !== undefined ? "msgids" : undefined;
-        const { replay, skip } = nativeReplayFor(parsed, model, session, msgs, log, renderMsgs, excluded);
+        const { replay, skip } = nativeReplayFor(parsed, model, session, msgs, log, cloudCode, renderMsgs, excluded);
         // #7439 follow-up (C6), re-cut 2026-11-29: LIVE RID STAMP (system
         // row = sentinel rid 0; live and cold rebuild are one number space).
         // Same reference when off.
@@ -682,13 +683,14 @@ export function prepareGoogleCountTokens(
     log: (level: string, msg: string) => void,
     session: Session,
     model?: string,
+    cloudCode = false,
 ): Prepared {
     const sessionId = session.id;
     try {
         const { msgs } = googleToCore(parsed);
         // Isolate both render telemetry and lazy content-store initialization.
         const preview = { ...session, metadata: { ...session.metadata } };
-        const { replay, skip } = nativeReplayFor(parsed, model, preview, msgs, log);
+        const { replay, skip } = nativeReplayFor(parsed, model, preview, msgs, log, cloudCode);
         const turn = core.processTurn({ messages: replay?.base ?? msgs, state: preview.state, config: ccrLoopConfig(preview, config), tokenCount: usageGradeInputBaseline(preview), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(preview) });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
         const encoded = replay?.encode(stripped, turn.state, rows => ({ contents: coreToGoogle(rows, { model }) }));

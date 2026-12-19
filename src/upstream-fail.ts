@@ -212,6 +212,15 @@ export function isExpectedFailFast(err: unknown): boolean {
     return err !== null && typeof err === "object" && (err as Record<symbol, unknown>)[EXPECTED_FAIL_FAST] === true;
 }
 
+// Defined here so both HTTP error funnels can use instanceof without
+// importing the server, its wire codecs or any transport dependency.
+export class GoogleSignedBatchError extends Error {
+    constructor() {
+        super("GOOGLE_SIGNED_BATCH_SPLIT: a fold removed the signed first call. Restore the folded batch and retry, or start a new conversation. History is preserved.");
+        this.name = "GoogleSignedBatchError";
+    }
+}
+
 /** #4254: build the client-facing proxy-failure response (status + headers + JSON
  *  body) from a thrown error, shared by EVERY egress site (startServer dispatch
  *  catch + the inline engine) so they render identically. Three deliberate changes
@@ -228,6 +237,13 @@ export function isExpectedFailFast(err: unknown): boolean {
  *   - the structured diag gains host/circuitOpen/retryAfterSeconds alongside the
  *     existing kind/code/hint (purely additive; byte-identical when none present). */
 export function buildProxyFailureResponse(msg: string, err: unknown): { status: number; headers: Record<string, string>; body: string } {
+    if (err instanceof GoogleSignedBatchError) {
+        return {
+            status: 400,
+            headers: { "content-type": "application/json", "x-bili-retryable": "false" },
+            body: JSON.stringify({ error: "acp-proxy failure: GOOGLE_SIGNED_BATCH_SPLIT", detail: err.message, retryable: false }),
+        };
+    }
     const uf = upstreamFailureOf(err);
     let cause = "";
     if (uf && uf.kind !== undefined) {

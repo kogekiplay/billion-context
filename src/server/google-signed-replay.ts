@@ -1,6 +1,9 @@
 import { baseIdOf, summaryMessageId, type CompressionBlock, type CompressionState } from "acp-kernel";
 import { coreToGoogle, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody } from "acp-kernel/wire";
 import type { SessionStore } from "../persist.js";
+import { GoogleSignedBatchError } from "../upstream-fail.js";
+
+export { GoogleSignedBatchError };
 
 const MAX_MESSAGES = 65_536;
 const MAX_BATCHES = 8;
@@ -10,9 +13,29 @@ const MAX_BYTES = 256 * 1024;
 type Snapshot = Pick<SessionStore, "unifiedMessageIdRows" | "unifiedTailSeqs" | "unifiedMessageContentByIds">;
 type Batch = { rows: BiliMessage[]; claims: ReturnType<Coverage>[]; missing: Set<string> };
 
+// The planner returns undefined on rejection. Pass its fixed-size counters
+// to checkedGoogleReplay even in that case. The key is the request-local
+// googleToCore array. Never retain a request, ID or user string in the value.
+type Rejection =
+    | "sourceShape" | "sourceRole" | "sourceIdentity" | "sourceOrder" | "sourceReference" | "sourceSignature"
+    | "sourceAdjacent" | "sourceProjection" | "sourceWire" | "sourceStamp"
+    | "coverageBudget" | "coverageVeto" | "leadUncovered" | "ownerConflict" | "callCoverage"
+    | "fullyCovered" | "signedSurvivor" | "messageBudget" | "batchBudget" | "callBudget" | "byteBudget"
+    | "snapshotUnavailable" | "snapshotRejected" | "snapshotCoverage" | "snapshotError" | "planError"
+    | "viewBudget" | "viewCoverage" | "viewSummary" | "viewOrder" | "viewAdjacent" | "viewStamp"
+    | "viewIdentity" | "viewReference" | "viewLatch" | "viewError";
+type Counts = Partial<Record<Rejection, number>>;
+const planning = new WeakMap<BiliMessage[], Counts>();
+
+function reject(counts: Counts, reason: Rejection): undefined {
+    counts[reason] = (counts[reason] ?? 0) + 1;
+}
+
 export interface GoogleSignedReplay {
     base: BiliMessage[];
-    apply(view: BiliMessage[], state: CompressionState): BiliMessage[];
+    readonly planned?: number;
+    readonly expectedPairs?: number;
+    apply(view: BiliMessage[], state: CompressionState, counts?: Counts): BiliMessage[];
 }
 
 type Coverage = (row: BiliMessage) => string | null | undefined;
@@ -68,12 +91,16 @@ function sameRow(a: BiliMessage, b: BiliMessage): boolean {
 
 // Match the entire ordered projection, including negative evidence: neither
 // missing calls nor their results may occur elsewhere under the same ids.
-function locate(view: BiliMessage[], rows: BiliMessage[], expected = rows, current?: CompressionState): number {
+function locate(view: BiliMessage[], rows: BiliMessage[], counts: Counts, expected = rows, current?: CompressionState): number {
+    const fail = (reason: Rejection) => {
+        reject(counts, reason);
+        return -1;
+    };
     const n = rows.length / 2;
     const ids = new Set(rows.map(m => baseIdOf(m.id)));
     const calls = new Set(rows.map(m => m.toolCallId));
     const wires = new Set(rows.map(m => m.wireIndex));
-    if (ids.size !== rows.length || calls.size !== n) return -1;
+    if (ids.size !== rows.length || calls.size !== n) return fail(current ? "viewIdentity" : "sourceIdentity");
     let start = -1;
     let seen = 0;
     for (let i = 0; i < view.length; i++) {
@@ -82,17 +109,21 @@ function locate(view: BiliMessage[], rows: BiliMessage[], expected = rows, curre
             && !wires.has(m.wireIndex)) continue;
         if (start === -1) start = i;
         const original = expected[seen];
-        if (i !== start + seen || !original || m.ledgerSeq !== original.ledgerSeq) return -1;
+        if (i !== start + seen || !original) return fail(current ? "viewOrder" : "sourceOrder");
+        if (m.ledgerSeq !== original.ledgerSeq) return fail(current ? "viewStamp" : "sourceStamp");
         seen++;
         if (sameRow(m, original)) continue;
         // Emergency truncation clips the display text. Google still sends the
         // original raw functionResponse, which must match byte for byte.
-        if (!current || m.contentType !== "tool-result" || m.text === original.text || m.rawGoogleParts?.length !== 1) return -1;
+        if (!current) return fail("sourceProjection");
+        if (m.contentType !== "tool-result" || m.text === original.text || m.rawGoogleParts?.length !== 1) return fail("viewIdentity");
         const ref = current.messageRefs.byRaw[m.id];
-        if (!ref || !current.emergencyTruncateLatch?.some(e => e.ref === ref && e.text === m.text)
-            || !sameRow({ ...m, text: original.text }, original)) return -1;
+        if (!ref) return fail("viewReference");
+        if (!current.emergencyTruncateLatch?.some(e => e.ref === ref && e.text === m.text)) return fail("viewLatch");
+        if (!sameRow({ ...m, text: original.text }, original)) return fail("viewIdentity");
     }
-    if (seen !== expected.length || view[start - 1]?.role === "assistant" || view[start + seen]?.role === "tool") return -1;
+    if (seen !== expected.length) return fail(current ? "viewOrder" : "sourceOrder");
+    if (view[start - 1]?.role === "assistant" || view[start + seen]?.role === "tool") return fail(current ? "viewAdjacent" : "sourceAdjacent");
     return start;
 }
 
@@ -136,44 +167,60 @@ function verifySnapshot(store: Snapshot, sessionId: string, batches: Batch[], re
 // The native codec joins adjacent model contents and adjacent user contents.
 // Check every physical part against its core before pairing. Keep the row order
 // intact: a response can answer an earlier call at any index on the user side.
-function originalBatch(contents: GoogleContent[], source: BiliMessage[], start: number, native: boolean): BiliMessage[] | undefined {
+function originalBatch(
+    contents: GoogleContent[], source: BiliMessage[], start: number, native: boolean, cloudCode: boolean, counts: Counts,
+): BiliMessage[] | undefined {
     const wire = source[start].wireIndex;
-    if (wire === undefined || source[start - 1]?.role === "assistant") return;
+    if (wire === undefined) return reject(counts, "sourceWire");
+    if (source[start - 1]?.role === "assistant") return reject(counts, "sourceAdjacent");
     const calls = new Map<string, string>();
     const results = new Set<string>();
+    // Unwrapped CloudCode can label both sides "model". Only an explicit
+    // model call run qualifies. The same physical part and pairing checks
+    // still apply, and no role is rewritten on the input.
+    let allowModelResults = native && cloudCode;
     let pos = start;
     for (let i = wire; i < contents.length; i++) {
         const { role, parts } = contents[i];
-        if (!Array.isArray(parts) || !parts.length) return;
+        if (!Array.isArray(parts) || !parts.length) return reject(counts, "sourceShape");
         const calling = !!parts[0].functionCall;
         const implicit = role === undefined || role === "";
         if (calling) {
-            if (results.size || (!native && i !== wire) || (role !== "model" && !(native && implicit))) return;
-        } else if (!calls.size || (!native && i !== wire + 1)
-            || !(role === "user" || role === "function" || role === "tool" || role === undefined || (native && role === ""))) return;
+            if (results.size || (!native && i !== wire)) return reject(counts, "sourceOrder");
+            if (role !== "model" && !(native && implicit)) return reject(counts, "sourceRole");
+            if (role !== "model") allowModelResults = false;
+        } else {
+            if (!calls.size || (!native && i !== wire + 1)) return reject(counts, "sourceOrder");
+            if (!(role === "user" || role === "function" || role === "tool" || role === undefined
+                || (native && role === "") || (allowModelResults && role === "model"))) return reject(counts, "sourceRole");
+        }
         for (const part of parts) {
             const row = source[pos++];
             const fn = calling ? part.functionCall : part.functionResponse;
-            if (!fn || typeof fn.id !== "string" || !fn.id.trim() || typeof fn.name !== "string" || !fn.name.trim()
-                || row?.wireIndex !== i || row.toolCallId !== fn.id || row.toolName !== fn.name
-                || row.rawGoogleParts?.length !== 1 || row.rawGoogleParts[0] !== part) return;
+            if (!fn) return reject(counts, "sourceShape");
+            if (typeof fn.id !== "string" || !fn.id.trim() || typeof fn.name !== "string" || !fn.name.trim()) return reject(counts, "sourceIdentity");
+            if (row?.wireIndex !== i) return reject(counts, "sourceWire");
+            if (row.toolCallId !== fn.id || row.toolName !== fn.name) return reject(counts, "sourceIdentity");
+            if (row.rawGoogleParts?.length !== 1 || row.rawGoogleParts[0] !== part) return reject(counts, "sourceReference");
             if (calling) {
-                if (calls.size >= MAX_CALLS || calls.has(fn.id) || row.role !== "assistant" || row.contentType !== "tool-call"
-                    || row.googleThoughtSignature !== part.thoughtSignature
-                    || (part.thoughtSignature !== undefined && !genuineSignature(part.thoughtSignature))
-                    || Object.keys(part).some(k => k !== "functionCall" && k !== "thoughtSignature")) return;
+                if (calls.size >= MAX_CALLS) return reject(counts, "callBudget");
+                if (calls.has(fn.id) || row.role !== "assistant" || row.contentType !== "tool-call") return reject(counts, "sourceIdentity");
+                if (row.googleThoughtSignature !== part.thoughtSignature
+                    || (part.thoughtSignature !== undefined && !genuineSignature(part.thoughtSignature))) return reject(counts, "sourceSignature");
+                if (Object.keys(part).some(k => k !== "functionCall" && k !== "thoughtSignature")) return reject(counts, "sourceShape");
                 calls.set(fn.id, fn.name);
             } else {
                 const fr = part.functionResponse!;
-                if (calls.get(fn.id) !== fn.name || results.has(fn.id) || row.role !== "tool" || row.contentType !== "tool-result"
-                    || (!native && source[start + results.size].toolCallId !== fn.id)
-                    || fr.response == null || (fr.parts !== undefined && (!Array.isArray(fr.parts) || fr.parts.length))
-                    || Object.keys(part).length !== 1) return;
+                if (calls.get(fn.id) !== fn.name || results.has(fn.id) || row.role !== "tool" || row.contentType !== "tool-result") return reject(counts, "sourceIdentity");
+                if (!native && source[start + results.size].toolCallId !== fn.id) return reject(counts, "sourceOrder");
+                if (fr.response == null || (fr.parts !== undefined && (!Array.isArray(fr.parts) || fr.parts.length))
+                    || Object.keys(part).length !== 1) return reject(counts, "sourceShape");
                 results.add(fn.id);
             }
         }
         if (calls.size >= 2 && results.size === calls.size) return source.slice(start, pos);
     }
+    return reject(counts, "sourceOrder");
 }
 
 function genuineSignature(value: unknown): boolean {
@@ -207,13 +254,6 @@ export function isGeminiModel(model: string | undefined): boolean {
 
 export function signedGemini(model: string | undefined, source: BiliMessage[]): boolean {
     return isGeminiModel(model) && !signedGroups(source).next().done;
-}
-
-export class GoogleSignedBatchError extends Error {
-    constructor() {
-        super("GOOGLE_SIGNED_BATCH_SPLIT: a fold removed the signed first call. Restore the folded batch and retry, or start a new conversation. History is preserved.");
-        this.name = "GoogleSignedBatchError";
-    }
 }
 
 export interface CheckedGoogleReplay extends GoogleSignedReplay {
@@ -255,7 +295,35 @@ function inspectWire(contents: GoogleContent[], siblings?: Map<string, Sibling>)
             first = false;
         }
     }
-    return { unsignedGroups, unsignedFirst: promoted.filter(lead => !present.has(lead)).length };
+    return { unsignedGroups, blocked: promoted.filter(lead => !present.has(lead)) };
+}
+
+function roleBucket(role: unknown) {
+    switch (role) {
+        case "user": case "model": case "function": case "tool": case "assistant": return role;
+        case undefined: case "": return "empty";
+        case null: return "null";
+        case "USER": case "MODEL": case "FUNCTION": case "TOOL": case "ASSISTANT": return "upper";
+        default: return "other";
+    }
+}
+
+// Count raw parts only for the blocked parallel groups. Never interpolate a
+// wire value, even for an unrecognized role. The output has fixed cardinality.
+function blockedRoles(contents: GoogleContent[], blocked: string[], siblings: Map<string, Sibling>) {
+    const leads = new Set(blocked);
+    type Roles = Partial<Record<ReturnType<typeof roleBucket>, number>>;
+    const fc: Roles = {}, fr: Roles = {};
+    const affected = (id?: string) => id && (leads.has(id) || leads.has(siblings.get(id)?.lead ?? ""));
+    for (const { role, parts } of contents) {
+        if (!Array.isArray(parts)) continue;
+        const bucket = roleBucket(role);
+        for (const part of parts) {
+            if (affected(part.functionCall?.id)) fc[bucket] = (fc[bucket] ?? 0) + 1;
+            if (affected(part.functionResponse?.id)) fr[bucket] = (fr[bucket] ?? 0) + 1;
+        }
+    }
+    return { fc, fr };
 }
 
 export function logSkippedGoogleReplay(
@@ -301,13 +369,27 @@ export function checkedGoogleReplay(
         }
     }
     const stats = inputStats(contents);
+    const reasons = planning.get(source);
+    planning.delete(source);
     const encode: CheckedGoogleReplay["encode"] = (view, state, build) => {
-        const messages = plan?.apply(view, state) ?? view;
+        const counts: Counts = { ...reasons };
+        const messages = plan?.apply(view, state, counts) ?? view;
         const body = build(messages);
-        const { unsignedGroups, unsignedFirst } = inspectWire(body.contents, siblings);
+        const { unsignedGroups, blocked } = inspectWire(body.contents, siblings);
         const restoredPairs = (messages.length - view.length) / 2;
-        log?.("debug", `[google-signed-replay] candidates=${candidates} restoredPairs=${restoredPairs} unsignedFirst=${unsignedFirst} unsignedGroups=${unsignedGroups} ${stats}`);
-        if (unsignedFirst) throw new GoogleSignedBatchError();
+        const summary = `[google-signed-replay] candidates=${candidates} restoredPairs=${restoredPairs} unsignedFirst=${blocked.length} unsignedGroups=${unsignedGroups} ${stats}`;
+        if (blocked.length) {
+            // A logging failure must never reach prepare's passthrough catch.
+            try {
+                log?.("debug", `${summary} blocked=${JSON.stringify({
+                    ...blockedRoles(contents, blocked, siblings),
+                    planSkipped: reasons === undefined ? 1 : 0, planned: plan?.planned ?? 0,
+                    expectedPairs: plan?.expectedPairs ?? 0, insertedPairs: restoredPairs, rejected: counts,
+                })}`);
+            } catch { /* The typed refusal takes precedence. */ }
+            throw new GoogleSignedBatchError();
+        }
+        log?.("debug", summary);
         return { messages, body };
     };
     return {
@@ -320,59 +402,96 @@ export function checkedGoogleReplay(
 
 export function planGoogleSignedReplay(
     model: string | undefined, contents: GoogleContent[], source: BiliMessage[], base: BiliMessage[],
-    state: CompressionState, sessionId: string, snapshot?: Snapshot, mode: "paired" | "native" = "paired",
+    state: CompressionState, sessionId: string, snapshot?: Snapshot, mode: "paired" | "native" = "paired", cloudCode = false,
 ): GoogleSignedReplay | undefined {
-    if (source.length > MAX_MESSAGES || (base !== source && !snapshot) || !signedGemini(model, source)) return;
+    const counts: Counts = {};
+    planning.set(source, counts);
+    if (source.length > MAX_MESSAGES) return reject(counts, "messageBudget");
+    if (base !== source && !snapshot) return reject(counts, "snapshotUnavailable");
+    if (!signedGemini(model, source)) return;
+    let readingSnapshot = false;
     try {
         const owners = coverage(state);
-        if (!owners) return;
+        if (!owners) return reject(counts, "coverageBudget");
         const batches: Batch[] = [];
         let budget = MAX_BYTES;
         for (let i = 0; i < source.length; i++) {
             const first = source[i];
             if (!signedLead(first)) continue;
-            const rows = originalBatch(contents, source, i, mode === "native");
+            // Exclude ordinary single-call turns from parallel-group rejection counts.
+            const rows = originalBatch(contents, source, i, mode === "native", cloudCode,
+                source[i + 1]?.contentType === "tool-call" ? counts : {});
             if (!rows) continue;
             const n = rows.length / 2;
             const claims = rows.map(owners);
             const leadResult = rows.findIndex((m, j) => j >= n && m.toolCallId === first.toolCallId);
-            if (!claims[leadResult] || claims.includes(null)) continue;
+            if (!claims[leadResult] || claims.includes(null)) {
+                reject(counts, claims.includes(null) ? "coverageVeto" : "leadUncovered");
+                continue;
+            }
             const missing = new Set(rows.slice(n).filter((_, j) => claims[n + j]).map(m => m.toolCallId!));
             const survivor = rows.slice(0, n).find(m => !missing.has(m.toolCallId!));
-            if (!survivor || survivor.googleThoughtSignature !== undefined) continue;
+            if (!survivor || survivor.googleThoughtSignature !== undefined) {
+                reject(counts, survivor ? "signedSurvivor" : "fullyCovered");
+                continue;
+            }
             if (claims[0]) {
-                if (claims[0] !== claims[leadResult] || claims.filter(Boolean).length !== 2) continue;
+                if (claims[0] !== claims[leadResult] || claims.filter(Boolean).length !== 2) {
+                    reject(counts, "ownerConflict");
+                    continue;
+                }
             } else {
                 // A result id can collide after history shrinks. Prune then
                 // strips its uncovered call as an orphan, even across blocks.
-                if (mode !== "native" || claims.slice(0, n).some(Boolean)) continue;
+                if (mode !== "native" || claims.slice(0, n).some(Boolean)) {
+                    reject(counts, "callCoverage");
+                    continue;
+                }
             }
-            if (batches.length >= MAX_BATCHES) return;
+            if (batches.length >= MAX_BATCHES) return reject(counts, "batchBudget");
             for (const m of rows) {
-                if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget) return;
+                if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget) return reject(counts, "byteBudget");
                 budget -= Buffer.byteLength(JSON.stringify(m.rawGoogleParts));
-                if (budget < 0) return;
+                if (budget < 0) return reject(counts, "byteBudget");
             }
-            if (locate(source, rows) !== i) return;
+            if (locate(source, rows, counts) !== i) return;
             batches.push({ rows, claims, missing });
         }
-        if (!batches.length || (snapshot && (!verifySnapshot(snapshot, sessionId, batches, base !== source ? base : undefined)
-            || !batches.every(batch => splitMatches(owners, batch))))) return;
+        if (!batches.length) return;
+        if (snapshot) {
+            readingSnapshot = true;
+            if (!verifySnapshot(snapshot, sessionId, batches, base !== source ? base : undefined)) return reject(counts, "snapshotRejected");
+            if (!batches.every(batch => splitMatches(owners, batch))) return reject(counts, "snapshotCoverage");
+            readingSnapshot = false;
+        }
         return {
-            base,
-            apply(view, current) {
+            base, planned: batches.length,
+            expectedPairs: batches.reduce((sum, b) => sum + b.missing.size, 0),
+            apply(view, current, attempt = {}) {
                 try {
-                    if (view.length > MAX_MESSAGES) return view;
+                    if (view.length > MAX_MESSAGES) {
+                        reject(attempt, "viewBudget");
+                        return view;
+                    }
                     const active = coverage(current);
-                    if (!active) return view;
+                    if (!active) {
+                        reject(attempt, "coverageBudget");
+                        return view;
+                    }
                     const summaries = new Set(view.filter(m => m.role === "system").map(m => m.id));
                     let out = view;
                     for (const batch of batches) {
-                        if (!splitMatches(active, batch)) continue;
+                        if (!splitMatches(active, batch)) {
+                            reject(attempt, "viewCoverage");
+                            continue;
+                        }
                         const { claims, rows, missing } = batch;
-                        if (claims.some(id => id && !summaries.has(summaryMessageId(id)))) continue;
+                        if (claims.some(id => id && !summaries.has(summaryMessageId(id)))) {
+                            reject(attempt, "viewSummary");
+                            continue;
+                        }
                         const survivors = rows.filter(m => !missing.has(m.toolCallId!));
-                        const start = locate(out, rows, survivors, current);
+                        const start = locate(out, rows, attempt, survivors, current);
                         if (start < 0) continue;
                         if (out === view) out = view.slice();
                         for (let i = 0; i < rows.length; i++) {
@@ -381,11 +500,12 @@ export function planGoogleSignedReplay(
                     }
                     return out;
                 } catch {
+                    reject(attempt, "viewError");
                     return view;
                 }
             },
         };
     } catch {
-        return;
+        return reject(counts, readingSnapshot ? "snapshotError" : "planError");
     }
 }
