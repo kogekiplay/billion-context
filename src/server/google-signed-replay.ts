@@ -68,7 +68,7 @@ function sameRow(a: BiliMessage, b: BiliMessage): boolean {
 
 // Match the entire ordered projection, including negative evidence: neither
 // missing calls nor their results may occur elsewhere under the same ids.
-function locate(view: BiliMessage[], rows: BiliMessage[], expected = rows): number {
+function locate(view: BiliMessage[], rows: BiliMessage[], expected = rows, current?: CompressionState): number {
     const n = rows.length / 2;
     const ids = new Set(rows.map(m => baseIdOf(m.id)));
     const calls = new Set(rows.map(m => m.toolCallId));
@@ -80,8 +80,16 @@ function locate(view: BiliMessage[], rows: BiliMessage[], expected = rows): numb
         if (!ids.has(baseIdOf(m.id)) && !(m.toolCallId && calls.has(m.toolCallId))
             && m.wireIndex !== rows[0].wireIndex && m.wireIndex !== rows[n].wireIndex) continue;
         if (start === -1) start = i;
-        if (i !== start + seen || seen >= expected.length || m.ledgerSeq !== expected[seen].ledgerSeq
-            || !sameRow(m, expected[seen++])) return -1;
+        const original = expected[seen];
+        if (i !== start + seen || !original || m.ledgerSeq !== original.ledgerSeq) return -1;
+        seen++;
+        if (sameRow(m, original)) continue;
+        // Emergency truncation clips the display text. Google still sends the
+        // original raw functionResponse, which must match byte for byte.
+        if (!current || m.contentType !== "tool-result" || m.text === original.text || m.rawGoogleParts?.length !== 1) return -1;
+        const ref = current.messageRefs.byRaw[m.id];
+        if (!ref || !current.emergencyTruncateLatch?.some(e => e.ref === ref && e.text === m.text)
+            || !sameRow({ ...m, text: original.text }, original)) return -1;
     }
     if (seen !== expected.length || view[start - 1]?.role === "assistant" || view[start + seen]?.role === "tool") return -1;
     return start;
@@ -263,7 +271,7 @@ export function planGoogleSignedReplay(
                         if (claims.some(id => id && !summaries.has(summaryMessageId(id)))) continue;
                         const missing = (i: number) => claims[n + i % n] !== undefined;
                         const survivors = rows.filter((_, i) => !missing(i));
-                        const start = locate(out, rows, survivors);
+                        const start = locate(out, rows, survivors, current);
                         if (start < 0) continue;
                         if (out === view) out = view.slice();
                         for (let i = 0; i < rows.length; i++) {

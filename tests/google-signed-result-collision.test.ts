@@ -6,7 +6,7 @@ import { googleToCore, type GooglePart, type GoogleRequestBody } from "acp-kerne
 import { loadOptions } from "../src/config.ts";
 import { createGoogleAdapter } from "../src/loop/adapter-google.ts";
 import { _setStoreForTest, SessionStore } from "../src/persist.ts";
-import { GoogleSignedBatchError, type GoogleSignedReplay } from "../src/server/google-signed-replay.ts";
+import { GoogleSignedBatchError, planGoogleSignedReplay, type GoogleSignedReplay } from "../src/server/google-signed-replay.ts";
 import { prepareGoogle, prepareGoogleCountTokens } from "../src/server/prepare-google.ts";
 import { createSession } from "../src/session.ts";
 
@@ -27,7 +27,7 @@ function pair(id: string, output = "", padding = "") {
     };
 }
 
-function fixture(n: number, padding = "") {
+function fixture(n: number, padding = "", survivorOutput = "") {
     // Each old block owns an entire, different exchange. Only the first n-1
     // outputs repeat in the shortened history, where occurrence numbers restart.
     const prior: GoogleRequestBody = { contents: [] };
@@ -36,7 +36,7 @@ function fixture(n: number, padding = "") {
         prior.contents.push({ role: "model", parts: [call] }, { role: "user", parts: [result] });
     }
     const old = googleToCore(prior).msgs;
-    const pairs = Array.from({ length: n }, (_, i) => pair(`current-${i}`, "", i ? "" : padding));
+    const pairs = Array.from({ length: n }, (_, i) => pair(`current-${i}`, i === n - 1 ? survivorOutput : "", i ? "" : padding));
     const calls: GooglePart[] = pairs.map(p => p.call);
     calls[0].thoughtSignature = "synthetic+/=";
     const results = pairs.map(p => p.result);
@@ -97,6 +97,47 @@ for (const n of [2, 3]) {
         });
     }
 }
+
+test("latched result clipping preserves the survivor and its full raw response across all outbound paths", async () => {
+    const f = fixture(3, "", "output ".repeat(1200));
+    const expected = structuredClone(tools(f.body));
+    const result = f.msgs.filter(m => m.contentType === "tool-result").at(-1)!;
+    const ref = f.session.state.messageRefs.byRaw[result.id];
+    const text = "output ...[truncated for context space]... output";
+    f.session.state.emergencyTruncateLatch = [{ ref, text }];
+    const counted = f.count();
+    const prepared = await f.generate();
+    for (const p of [counted, prepared]) assert.deepEqual(tools(JSON.parse(String(p.body))), expected);
+    const replay = (prepared.google as { signedReplay: GoogleSignedReplay }).signedReplay;
+    const turn = f.core.processTurn({ messages: replay.base, state: f.session.state, config, tokenCount: 0, renderTags: "text-only" });
+    const survivor = turn.messages.find(m => m.id === result.id)!;
+    assert.equal(survivor.text, text);
+    const restored = replay.apply(turn.messages, turn.state);
+    assert.equal(restored.find(m => m.id === result.id), survivor);
+    assert.equal(survivor.text, text);
+    const adapter = createGoogleAdapter({}, undefined, undefined, model);
+    assert.deepEqual(tools(adapter.buildRequest(restored, "", {}) as GoogleRequestBody), expected);
+    assert.deepEqual(tools(f.body), expected);
+    const altered = turn.messages.map(m => m === survivor ? { ...m, rawGoogleParts: [pair(m.toolCallId!, "changed").result] } : m);
+    assert.throws(() => replay.apply(altered, turn.state), GoogleSignedBatchError);
+    assert.throws(() => replay.apply(turn.messages, { ...turn.state, emergencyTruncateLatch: [] }), GoogleSignedBatchError);
+});
+
+test("a clipped snapshot original is rejected even with an exact raw response and a matching latch", () => {
+    const f = fixture(2, "", "output ".repeat(1200));
+    const result = f.msgs.filter(m => m.contentType === "tool-result").at(-1)!;
+    const text = "clipped";
+    f.session.state.emergencyTruncateLatch = [{ ref: f.session.state.messageRefs.byRaw[result.id], text }];
+    const rows = f.msgs.map((m, seq) => ({ seq, msgId: m.id, role: m.role, kind: m.contentType, content: JSON.stringify(m) }));
+    const plan = () => planGoogleSignedReplay(model, f.body.contents, f.msgs, f.msgs, f.session.state, f.session.id, {
+        unifiedTailSeqs: () => rows.map(r => r.seq),
+        unifiedMessageIdRows: () => rows,
+        unifiedMessageContentByIds: (_, ids) => rows.filter(r => ids.includes(r.msgId)),
+    }, "native");
+    assert.ok(plan());
+    rows.find(r => r.msgId === result.id)!.content = JSON.stringify({ ...result, text });
+    assert.equal(plan(), undefined);
+});
 
 test("fully compressed signed batch stays compressed", async () => {
     const f = fixture(3);
