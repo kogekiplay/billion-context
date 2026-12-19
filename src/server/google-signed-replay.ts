@@ -424,29 +424,30 @@ export function planGoogleSignedReplay(
             if (!rows) continue;
             const n = rows.length / 2;
             const claims = rows.map(owners);
-            const leadResult = rows.findIndex((m, j) => j >= n && m.toolCallId === first.toolCallId);
-            if (!claims[leadResult] || claims.includes(null)) {
+            // A collision can orphan the opposite side. Only unwrapped native
+            // CloudCode admits a call-side hit without a covered response.
+            const allowCallHit = mode === "native" && cloudCode;
+            const missing = new Set(rows.filter((_, j) => claims[j] && (j >= n || allowCallHit)).map(m => m.toolCallId!));
+            if (!missing.has(first.toolCallId!) || claims.includes(null)) {
                 reject(counts, claims.includes(null) ? "coverageVeto" : "leadUncovered");
                 continue;
             }
-            const missing = new Set(rows.slice(n).filter((_, j) => claims[n + j]).map(m => m.toolCallId!));
             const survivor = rows.slice(0, n).find(m => !missing.has(m.toolCallId!));
             if (!survivor || survivor.googleThoughtSignature !== undefined) {
                 reject(counts, survivor ? "signedSurvivor" : "fullyCovered");
                 continue;
             }
-            if (claims[0]) {
-                if (claims[0] !== claims[leadResult] || claims.filter(Boolean).length !== 2) {
+            const leadResult = rows.findIndex((m, j) => j >= n && m.toolCallId === first.toolCallId);
+            const hits = claims.filter(Boolean).length;
+            if (claims[0] && claims[leadResult]) {
+                if (claims[0] !== claims[leadResult] || hits !== 2) {
                     reject(counts, "ownerConflict");
                     continue;
                 }
-            } else {
-                // A result id can collide after history shrinks. Prune then
-                // strips its uncovered call as an orphan, even across blocks.
-                if (mode !== "native" || claims.slice(0, n).some(Boolean)) {
-                    reject(counts, "callCoverage");
-                    continue;
-                }
+            } else if (mode !== "native" || hits !== missing.size) {
+                // Every collision must explain exactly one covered row per pair.
+                reject(counts, "callCoverage");
+                continue;
             }
             if (batches.length >= MAX_BATCHES) return reject(counts, "batchBudget");
             for (const m of rows) {
