@@ -16,6 +16,7 @@
 //     upgrade scenario demonstrably churns (the bug this lane fixes);
 //  7. storage unavailable: D quietly falls back to the legacy path.
 import assert from "node:assert/strict";
+import { createHash, Hash } from "node:crypto";
 import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
@@ -33,7 +34,8 @@ process.env.BILI_STORAGE_UNIFIED = "shadow";
 process.env.BILI_CONFIG_FILE = path.join(mkdtempSync(path.join(tmpdir(), "bili-snap-hermetic-")), "no-config.json");
 
 import { defaultConfig } from "acp-kernel";
-import { __setMessageIdSaltForTests } from "acp-kernel/wire";
+import { __setMessageIdSaltForTests, type BiliMessage } from "acp-kernel/wire";
+import { classifyShadowForTest, identitySig } from "../src/server/snapshot-render.ts";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest, getStore } from "../src/persist.ts";
@@ -709,4 +711,97 @@ test("#3812 D on: an uncovered same-text sibling in the prefix must render", asy
     }, true);
 });
 
+// The previous shadow digest is persisted and compared on the next turn.
+function legacyShadowDigest(rows: BiliMessage[]): string {
+    const bytes = rows.map(m => `${m.id}\u0000${identitySig(m)}`).join("\u0001");
+    return createHash("sha256").update(bytes).digest("hex").slice(0, 16);
+}
 
+test("shadow digests preserve empty, Unicode, embedded separators and prior-turn comparisons", () => {
+    const empty = classifyShadowForTest({ clientMsgs: [], view: [], coveredClientIds: new Set() });
+    assert.equal(empty.inputDigest, "e3b0c44298fc1c14");
+    assert.equal(empty.viewDigest, empty.inputDigest);
+    const clientMsgs: BiliMessage[] = [
+        { id: "a\u0001\u0000", role: "user", contentType: "text" },
+        { id: "界\ud800", role: "tool", contentType: "tool-result", toolName: "名|\ud800", text: "\udc00🌏e\u0301|\u0000\u0001\ud800" },
+        { id: "\udc00", role: "assistant", contentType: "reasoning", text: "尾" },
+    ];
+    assert.equal(identitySig(clientMsgs[0]), "user|text||");
+    assert.equal(identitySig(clientMsgs[1]), "tool|tool-result|名|\ud800|\udc00🌏e\u0301|\u0000\u0001\ud800");
+    const view: BiliMessage[] = [{ ...clientMsgs[0], id: "acp_summary_b1", text: "摘要" }, ...clientMsgs.slice(1)];
+    // Persisted values from the pre-streaming format, independent of identitySig.
+    const prev = { inputDigest: "aa8b9f587bddbaac", viewDigest: "8880446a96f5c511" };
+    const args = { clientMsgs, view, coveredClientIds: new Set([clientMsgs[0].id]), prev };
+    assert.deepEqual(classifyShadowForTest(args), { ...prev, lostTail: 0, duplicateIds: [], suppressed: 1, unstablePrefix: false });
+    const changed = [{ ...view[0], text: "changed" }, ...view.slice(1)];
+    const after = classifyShadowForTest({ ...args, view: changed });
+    assert.equal(after.viewDigest, legacyShadowDigest(changed));
+    assert.equal(after.unstablePrefix, true);
+    assert.equal(classifyShadowForTest({ ...args, view: changed, clientMsgs: [] }).unstablePrefix, false);
+});
+
+test("shadow digests include image signatures in inline, offloaded and fallback forms", () => {
+    const image = (value: unknown): BiliMessage => ({
+        id: "m", role: "user", contentType: "text", text: "[image]", imagePart: true, imageBase64: value as string,
+    });
+    const bytes = "YWJj";
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const inline = image(bytes);
+    const stored = image({ $media: hash });
+    assert.equal(identitySig(inline), "user|text||[image]|img:" + hash.slice(0, 24));
+    assert.equal(identitySig(stored), identitySig(inline));
+    const common = [image(""), image({ alt: "图" }), image(undefined)];
+    const clientMsgs = [inline, ...common];
+    const view = [stored, ...common];
+    const args = { clientMsgs, view, coveredClientIds: new Set<string>() };
+    const result = classifyShadowForTest(args);
+    assert.equal(result.inputDigest, legacyShadowDigest(clientMsgs));
+    assert.equal(result.viewDigest, result.inputDigest);
+    assert.notEqual(classifyShadowForTest({ ...args, view: [image("ZGVm"), ...common] }).viewDigest, result.viewDigest);
+});
+
+test("shadow digest updates stay field-sized for a long mixed history", t => {
+    const rows = Array.from({ length: 256 }, (_, i): BiliMessage => ({
+        id: String(i), role: "user", contentType: "text", text: "x".repeat(8191) + (i === 128 ? "😀" : "y"),
+    }));
+    const expected = legacyShadowDigest(rows);
+    const update = t.mock.method(Hash.prototype, "update");
+    const result = classifyShadowForTest({ clientMsgs: rows, view: rows, coveredClientIds: new Set() });
+    update.mock.restore();
+    assert.equal(result.inputDigest, expected);
+    assert.equal(result.viewDigest, expected);
+    assert.ok(update.mock.callCount() > 0);
+    for (const call of update.mock.calls) assert.ok(call.arguments[0].length <= 8193, "history was concatenated before hashing");
+});
+
+test("shadow ID hits only build signature parts for the two digests", () => {
+    const text = "界" + ".".repeat(8192);
+    let reads = 0;
+    const rows = Array.from({ length: 64 }, (_, i): BiliMessage => ({
+        id: String(i), role: "user", contentType: "text", text,
+        get toolName() { reads++; return ""; },
+    }));
+    const result = classifyShadowForTest({ clientMsgs: rows, view: rows, coveredClientIds: new Set() });
+    assert.equal(result.lostTail, 0);
+    assert.equal(result.inputDigest, result.viewDigest);
+    assert.equal(reads, 2 * rows.length);
+});
+
+test("shadow fallback preserves literal signatures, membership and duplicate ID order", () => {
+    const row = (id: string, text: string, toolName = ""): BiliMessage => ({ id, role: "tool", contentType: "tool-result", toolName, text });
+    const image = { ...row("b", "[image]"), imagePart: true as const, imageBase64: "YWJj" };
+    const hash = createHash("sha256").update(image.imageBase64).digest("hex");
+    const anchor = row("acp_summary_1", "anchor");
+    const view = [image, row("a", "c", "a|b"), row("a", "\ud800"), row("b", ""), anchor, anchor];
+    const clientMsgs = [
+        row("b", "id wins"), row("x", "b|c", "a"), row("x", "b|c", "a"), row("y", "\ud800"),
+        row("z", "[image]|img:" + hash.slice(0, 24)), { ...image, id: "stored", imageBase64: { $media: hash } as unknown as string },
+        row("empty", ""), row("low", "\udc00"), row("replacement", "\ufffd"), anchor,
+        { ...image, id: "other", imageBase64: "ZGVm" },
+    ];
+    const coveredClientIds = new Set(["x", "replacement", "other"]);
+    assert.deepEqual(classifyShadowForTest({ clientMsgs, view, coveredClientIds }), {
+        lostTail: 2, suppressed: 2, duplicateIds: ["b", "a"], unstablePrefix: false,
+        inputDigest: legacyShadowDigest(clientMsgs), viewDigest: legacyShadowDigest(view),
+    });
+});

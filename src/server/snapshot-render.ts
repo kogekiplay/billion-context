@@ -70,13 +70,18 @@ const MIN_SEAM_RUN = 2;
  *  when the id bytes were re-minted by an upgrade. Image cores share the
  *  "[image]" text, so the image BYTES ride the signature (see #4390). */
 export function identitySig(m: BiliMessage): string {
+    const [prefix, text, img] = identityParts(m);
+    return prefix + text + img;
+}
+
+function identityParts(m: BiliMessage): [string, string, string] {
     const text = typeof m.text === "string" ? m.text : "";
     // #4390: hash the image BYTES, never the length — same-size screenshots
     // used to collide and chain a false seam (silent truncation). The walk
     // only touches the tail region, so per-request hashing is bounded; a
     // 24-hex prefix is far beyond collision reach for seam evidence.
     const img = m.imagePart === true ? `|img:${imageSigPart(m.imageBase64)}` : "";
-    return `${m.role}|${m.contentType}|${m.toolName ?? ""}|${text}${img}`;
+    return [`${m.role}|${m.contentType}|${m.toolName ?? ""}|`, text, img];
 }
 
 /** The 24-hex image identity, robust to the media-OFFLOADED storage form:
@@ -570,33 +575,74 @@ interface ShadowClassify {
     viewDigest: string;
 }
 
+// Stream the exact legacy id + NUL + identitySig records separated by SOH.
+// Each boundary touches an ASCII delimiter, so UTF-8 encoding each part
+// independently cannot split a surrogate pair. Keep large text standalone.
+function shadowDigest(msgs: BiliMessage[]): string {
+    const hash = createHash("sha256");
+    for (let i = 0; i < msgs.length; i++) {
+        const m = msgs[i];
+        const [prefix, text, img] = identityParts(m);
+        hash.update(`${i ? "\u0001" : ""}${m.id}\u0000${prefix}`);
+        hash.update(text);
+        if (img) hash.update(img);
+    }
+    return hash.digest("hex").slice(0, 16);
+}
+
+type ShadowSig = ReturnType<typeof identityParts>;
+
+// Compare the exact concatenation without retaining a flattened copy of each
+// text. Separators can occur in the fields, so tuple equality isn't enough.
+function compareShadowSig(a: ShadowSig, b: ShadowSig): number {
+    const lengthDiff = a[0].length + a[1].length + a[2].length - b[0].length - b[1].length - b[2].length;
+    if (lengthDiff) return lengthDiff;
+    let i = 0, j = 0, left = 0, right = 0;
+    while (i < a.length && j < b.length) {
+        const n = Math.min(a[i].length - left, b[j].length - right);
+        const x = a[i].slice(left, left + n);
+        const y = b[j].slice(right, right + n);
+        if (x !== y) return x < y ? -1 : 1;
+        left += n;
+        right += n;
+        if (left === a[i].length) { i++; left = 0; }
+        if (right === b[j].length) { j++; right = 0; }
+    }
+    return 0;
+}
+
+function hasShadowSig(sorted: ShadowSig[], sig: ShadowSig): boolean {
+    let lo = 0, hi = sorted.length;
+    while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const cmp = compareShadowSig(sorted[mid], sig);
+        if (cmp === 0) return true;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return false;
+}
+
 export function classifyShadowForTest(x: ShadowClassifyInput): ShadowClassify {
-    const digest = (msgs: BiliMessage[]): string =>
-        createHash("sha256").update(msgs.map((m) => `${m.id}\u0000${identitySig(m)}`).join("\u0001")).digest("hex").slice(0, 16);
     const isAnchor = (m: BiliMessage): boolean => typeof m.id === "string" && m.id.startsWith("acp_summary_");
-    const viewIds = new Set<string>();
-    const viewSigCount = new Map<string, number>();
     const idCount = new Map<string, number>();
     for (const m of x.view) {
         if (isAnchor(m)) continue;
-        viewIds.add(m.id);
         idCount.set(m.id, (idCount.get(m.id) ?? 0) + 1);
-        const sig = identitySig(m);
-        viewSigCount.set(sig, (viewSigCount.get(sig) ?? 0) + 1);
     }
+    let viewSigs: ShadowSig[] | undefined;
     let lostTail = 0;
     let suppressed = 0;
     for (const m of x.clientMsgs) {
-        const inView = viewIds.has(m.id) || (viewSigCount.get(identitySig(m)) ?? 0) > 0;
-        if (x.coveredClientIds.has(m.id)) {
-            if (!inView) suppressed++; // expected fold suppression: info, never an error
-            continue;
-        }
-        if (!inView) lostTail++; // a non-covered client message vanished from the would-be view
+        if (idCount.has(m.id)) continue;
+        viewSigs ??= x.view.filter(row => !isAnchor(row)).map(identityParts).sort(compareShadowSig);
+        if (hasShadowSig(viewSigs, identityParts(m))) continue;
+        if (x.coveredClientIds.has(m.id)) suppressed++; // expected fold suppression
+        else lostTail++;
     }
     const duplicateIds = [...idCount.entries()].filter(([, c]) => c > 1).map(([id]) => id);
-    const inputDigest = digest(x.clientMsgs);
-    const viewDigest = digest(x.view);
+    const inputDigest = shadowDigest(x.clientMsgs);
+    const viewDigest = shadowDigest(x.view);
     const unstablePrefix =
         x.prev?.inputDigest !== undefined && x.prev.inputDigest === inputDigest && x.prev.viewDigest !== undefined && x.prev.viewDigest !== viewDigest;
     return { lostTail, duplicateIds, unstablePrefix, suppressed, inputDigest, viewDigest };
