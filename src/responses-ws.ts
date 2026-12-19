@@ -7,6 +7,7 @@ import { fetchWithTimeout, type FetchOptions } from "./fetch-util.js";
 import { limitsReceiveBytes } from "./knobs.js";
 import { featureEnabled } from "./rollout.js";
 import { getStore } from "./persist.js";
+import { BufferedWsInput, discardWsBody, encodeWsBody, parseWsFrame, pushWsBody } from "./responses-ws-body.js";
 import { responsesToCoreWithToolImages } from "./responses-tool-output.js";
 import { identitySig, SnapshotAnchorFallbackError, WS_ANCHORED_REQ_PROP } from "./server/snapshot-render.js";
 import { withFetchTransport } from "./fetch-transport.js";
@@ -182,6 +183,14 @@ function comparable(item: unknown): unknown {
     return result;
 }
 
+// Only the newest settings apply to a continuation. Carrying the whole
+// checkpoint forward also retained obsolete tool schemas and instructions.
+interface ReplayLevel {
+    input: unknown;
+    output: unknown[];
+    base?: ReplayLevel;
+}
+
 interface Checkpoint {
     id: string;
     request: JsonObject;
@@ -189,7 +198,7 @@ interface Checkpoint {
     interrupted?: boolean;
     /** #4804: prior checkpoint this one continued — steady-state deltas stay
      *  O(1) memory; expand() walks the chain only on the legacy fallback. */
-    base?: Checkpoint;
+    base?: ReplayLevel;
     /** #4804: identitySig of the last core message of `request`'s conversion —
      *  pins the transcript's last row to this exact turn body. */
     tailSig?: string;
@@ -286,28 +295,23 @@ export class ResponsesWsHistory {
             // carries a complete reconstruction in request.input; every later
             // level contributes only its own tail + output (its augmented body
             // would double-count the echoed previous output otherwise).
-            const levels: Checkpoint[] = [];
-            let cursor: Checkpoint | undefined = this.checkpoint;
-            while (cursor) {
-                levels.push(cursor);
-                cursor = cursor.base;
-            }
-            const base = levels[levels.length - 1];
-            if (!base || !Array.isArray(base.request.input)) throw new Error("previous_response_not_found");
-            // Per-level contribution in conversation order: the base's complete
-            // input, then each later level's own tail followed by its output.
+            const latest = this.checkpoint!;
+            const levels: ReplayLevel[] = [];
+            for (let level = latest.base; level; level = level.base) levels.push(level);
             const input: unknown[] = [];
-            for (let i = levels.length - 1; i >= 0; i--) {
-                const level = levels[i];
-                const added = i === levels.length - 1 ? level.request.input : level.tail;
-                if (Array.isArray(added)) for (const item of added) input.push(item);
-                for (const item of level.output) input.push(item);
-            }
+            const append = (items: unknown, output: unknown[]): void => {
+                if (items instanceof BufferedWsInput) items.appendTo(input);
+                else if (Array.isArray(items)) for (const item of items) input.push(item);
+                else throw new Error("previous_response_not_found");
+                for (const item of output) input.push(item);
+            };
+            for (let i = levels.length - 1; i >= 0; i--) append(levels[i].input, levels[i].output);
+            append(latest.base ? latest.tail ?? [] : latest.request.input, latest.output);
             for (const item of request.input) input.push(item);
             // #2966: generate is a per-request action control, not conversation
             // state — a prewarm's generate:false must not leak into a continuation
             // that omits the field (the upstream would then refuse to generate).
-            const { generate: _priorGenerate, ...topRequest } = levels[0].request;
+            const { generate: _priorGenerate, ...topRequest } = latest.request;
             return { ...topRequest, ...request, input };
         }
         return request;
@@ -329,19 +333,19 @@ export class ResponsesWsHistory {
         return this.checkpoint;
     }
 
-    commit(request: JsonObject, response: unknown, opts?: { tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
+    commit(request: JsonObject, response: unknown, opts?: { requestBytes?: number; tailSig?: string; continuedId?: string; tail?: unknown[] }): void {
         if (!object(response) || response.status !== "completed" || typeof response.id !== "string" || !Array.isArray(response.output)) return;
         this.save(request, response.id, response.output, opts);
     }
 
-    commitInterrupted(request: JsonObject, id: string, output: JsonObject[], delta?: { id: string; tail: unknown[] }): void {
+    commitInterrupted(request: JsonObject, id: string, output: JsonObject[], delta?: { id: string; tail: unknown[] }, requestBytes?: number): void {
         // No verified transcript anchor exists for a cancelled turn. Always
         // expand the next continuation locally, including any prior delta chain.
-        this.save(request, id, output, { interrupted: true, continuedId: delta?.id, tail: delta?.tail });
+        this.save(request, id, output, { interrupted: true, requestBytes, continuedId: delta?.id, tail: delta?.tail });
     }
 
-    private save(request: JsonObject, id: string, output: unknown[], opts?: { tailSig?: string; continuedId?: string; tail?: unknown[]; interrupted?: boolean }): void {
-        if (Buffer.byteLength(JSON.stringify(request)) + Buffer.byteLength(JSON.stringify(output)) > this.limitBytes) {
+    private save(request: JsonObject, id: string, output: unknown[], opts?: { requestBytes?: number; tailSig?: string; continuedId?: string; tail?: unknown[]; interrupted?: boolean }): void {
+        if ((opts?.requestBytes ?? Buffer.byteLength(JSON.stringify(request))) + Buffer.byteLength(JSON.stringify(output)) > this.limitBytes) {
             this.clear();
             return;
         }
@@ -356,7 +360,11 @@ export class ResponsesWsHistory {
             request,
             output,
             ...(opts?.interrupted ? { interrupted: true } : {}),
-            ...(chained && prior ? { base: prior } : {}),
+            ...(chained && prior ? { base: {
+                input: prior.base ? prior.tail ?? [] : prior.request.input,
+                output: prior.output,
+                base: prior.base,
+            } } : {}),
             ...(opts?.tailSig ? { tailSig: opts.tailSig } : {}),
             ...(opts?.tail ? { tail: [...opts.tail] } : {}),
         };
@@ -405,6 +413,18 @@ export class ResponsesWsUpstream {
         else if (socket) this.resetHistory(reason);
         else this.history.clear();
         if (socket && socket.readyState < UpstreamWebSocket.CLOSING) socket.close();
+    }
+
+    // Exchange listeners are removed on every terminal. Keep a connection-
+    // scoped listener too: an idle peer can close between turns. A delayed
+    // close from a superseded socket must never clear its replacement.
+    private watchClose(socket: InstanceType<typeof UpstreamWebSocket>): void {
+        socket.addEventListener("close", () => {
+            if (this.socket !== socket) return;
+            this.socket = undefined;
+            this.key = undefined;
+            if (!this.active) this.resetHistory("reconnect");
+        }, { once: true });
     }
 
     private async connect(url: string, options: FetchOptions): Promise<InstanceType<typeof UpstreamWebSocket>> {
@@ -457,6 +477,7 @@ export class ResponsesWsUpstream {
             if (options.signal?.aborted) aborted();
             else options.signal?.addEventListener("abort", aborted, { once: true });
         });
+        this.watchClose(socket);
         return socket;
     }
 
@@ -535,6 +556,7 @@ export class ResponsesWsUpstream {
             let ended = false;
             let retryFull = request.previous_response_id !== undefined;
             let receivedEvents = 0;
+            let fullBodyBytes: number | undefined;
             let send = 0;
             const encoder = new TextEncoder();
             // #3701: log the EXACT outbound frame bytes — the upstream gateway judges by
@@ -542,7 +564,15 @@ export class ResponsesWsUpstream {
             // rejections (close 1009).
             const sendCreate = (payload: JsonObject): void => {
                 const frameText = JSON.stringify({ ...payload, ...egressTransportFields, type: "response.create" });
-                this.log("info", `upstream send mode=${payload.previous_response_id === undefined ? "full" : "delta"} bytes=${Buffer.byteLength(frameText)}`);
+                const frameBytes = Buffer.byteLength(frameText);
+                if (payload === body) {
+                    // body contains input and has no transport keys. Appending
+                    // the transport object replaces its opening "{" with ","
+                    // and the body's closing "}" with the rest of the suffix.
+                    const suffix = JSON.stringify({ ...egressTransportFields, type: "response.create" });
+                    fullBodyBytes = frameBytes - Buffer.byteLength(suffix) + 1;
+                }
+                this.log("info", `upstream send mode=${payload.previous_response_id === undefined ? "full" : "delta"} bytes=${frameBytes}`);
                 send = ++this.sendSequence;
                 // Allowlisted fingerprints only: never log payloads, headers, or the connection key.
                 this.log("debug", `upstream cache-diagnostic ${JSON.stringify({
@@ -656,7 +686,7 @@ export class ResponsesWsUpstream {
                             clean();
                             if (completed) this.history.clear();
                             else this.resetHistory(frame.type);
-                            this.history.commit(body, completed);
+                            this.history.commit(body, completed, { requestBytes: fullBodyBytes });
                             resolve(new Response(JSON.stringify(completed ?? frame.response), { headers: { "content-type": "application/json" } }));
                         } else if (frame.type === "error") fail(new Error("Responses WebSocket upstream error"), "upstream-error");
                         return;
@@ -682,7 +712,7 @@ export class ResponsesWsUpstream {
                         clean();
                         if (completed) this.history.clear();
                         else this.resetHistory(String(frame.type));
-                        this.history.commit(body, completed);
+                        this.history.commit(body, completed, { requestBytes: fullBodyBytes });
                         controller?.close();
                     }
                 } catch (error) {
@@ -742,6 +772,8 @@ class ResponsesWsTurn {
         readonly delta: { id: string; tail: unknown[] } | undefined,
         readonly codex: boolean,
         private readonly interruptBudget: number,
+        readonly requestBytes: number,
+        readonly tailSig?: string,
     ) {}
 
     get prewarm(): boolean {
@@ -901,6 +933,15 @@ class ResponsesWsResponse extends http.ServerResponse {
 // transport with its continuation checkpoints, and the SSE response sink that
 // re-frames pipeline output for the client.
 
+// A socket opened under withFetchTransport can outlive many turns. Keep
+// its AsyncLocalStorage value out of the scope containing req, res and wire.
+function turnTransport(transport: ResponsesWsUpstream, signal: AbortSignal) {
+    return async (url: string, options: FetchOptions): Promise<Response> => {
+        signal.throwIfAborted();
+        return transport.fetch(url, { ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal });
+    };
+}
+
 export class ResponsesWsSession implements WsBridgeSession {
     private transport: ResponsesWsUpstream;
     private readonly history = new ResponsesWsHistory();
@@ -921,9 +962,11 @@ export class ResponsesWsSession implements WsBridgeSession {
     private finish(turn: ResponsesWsTurn): void {
         if (this.active !== turn) return;
         const res = turn.res;
+        if (res) discardWsBody(res.req);
         if (res?.response) {
             this.history.commit(turn.request, res.response, {
-                tailSig: computeTailSig(turn.request) ?? undefined,
+                requestBytes: turn.requestBytes,
+                tailSig: turn.tailSig,
                 continuedId: turn.delta?.id,
                 tail: turn.delta?.tail,
             });
@@ -942,6 +985,7 @@ export class ResponsesWsSession implements WsBridgeSession {
     private stop(reason: string): void {
         const turn = this.active;
         this.active = undefined;
+        if (turn?.res) discardWsBody(turn.res.req);
         turn?.res?.destroy();
         turn?.abort.abort();
         this.transport.close(reason);
@@ -963,7 +1007,7 @@ export class ResponsesWsSession implements WsBridgeSession {
             this.stop("client-interrupt");
             // Late reader cancellations or retries still own the old transport.
             this.transport = this.newTransport();
-            if (output) this.history.commitInterrupted(turn.request, id, output, turn.delta);
+            if (output) this.history.commitInterrupted(turn.request, id, output, turn.delta, turn.requestBytes);
             else this.history.clear();
         }
         this.completedId = undefined;
@@ -988,14 +1032,14 @@ export class ResponsesWsSession implements WsBridgeSession {
             peer.send(JSON.stringify(errorFrame(code, message, status)));
         };
         let body: JsonObject;
-        let wire = "";
+        let wire: ReturnType<typeof encodeWsBody>;
         let anchoredTailSig: string | undefined;
         // #4804: set ONLY on the delta short-circuit — legacy full-replay turns
         // commit flat (their body is already a complete reconstruction; chaining
         // below it would double-count history).
         let deltaContinuation: { id: string; tail: unknown[] } | undefined;
         try {
-            const rawFrame: unknown = JSON.parse(data.toString());
+            const rawFrame = parseWsFrame(data);
             if (codex && object(rawFrame) && rawFrame.type === "response.interrupt") {
                 this.interrupt(rawFrame);
                 return;
@@ -1046,8 +1090,8 @@ export class ResponsesWsSession implements WsBridgeSession {
                 // instead of the fixed 100 MiB cap that killed long sessions pre-dispatch.
                 body = { ...this.history.expand(frame), stream: true };
             }
-            wire = JSON.stringify(body);
-            if (Buffer.byteLength(wire) > this.budget) {
+            wire = encodeWsBody(body, this.budget);
+            if (wire.bytes > this.budget) {
                 refuse("request_too_large", `response.create exceeds the ${Math.round(this.budget / (1024 * 1024))} MiB request limit`, 413);
                 return;
             }
@@ -1060,7 +1104,12 @@ export class ResponsesWsSession implements WsBridgeSession {
             return;
         }
         this.completedId = undefined;
-        const turn = new ResponsesWsTurn(body, deltaContinuation, codex, this.budget);
+        // Delta anchors are opt-in. Don't convert an entire history to core
+        // messages at every terminal on lanes that never consume the signature.
+        const tailSig = featureEnabled("wsDeltaContinuation") && !this.context.source.headers["x-bili-plugin"]
+            ? computeTailSig(body) ?? undefined : undefined;
+        const checkpoint = wire.input && !deltaContinuation ? { ...body, input: wire.input } : body;
+        const turn = new ResponsesWsTurn(checkpoint, deltaContinuation, codex, this.budget, wire.bytes, tailSig);
         this.active = turn;
         const transport = this.transport;
         const signal = turn.abort.signal;
@@ -1083,11 +1132,12 @@ export class ResponsesWsSession implements WsBridgeSession {
         // tools and compression prompts into a no-generation request is pure
         // byte inflation. Forward verbatim on the upstream transport.
         if (turn.prewarm) {
+            const probeBody = Buffer.concat(wire.chunks);
             void (async () => {
                 let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
                 try {
                     const response = await transport.fetch(this.context.upstreamUrl, {
-                        method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: wire, signal,
+                        method: "POST", headers: { ...handshakeHeaders, "content-type": "application/json" }, body: probeBody, signal,
                     });
                     res.statusCode = response.status;
                     reader = response.body?.getReader();
@@ -1117,14 +1167,10 @@ export class ResponsesWsSession implements WsBridgeSession {
         if (anchoredTailSig !== undefined) {
             Object.defineProperty(req, WS_ANCHORED_REQ_PROP, { value: { tailSig: anchoredTailSig }, enumerable: false });
         }
-        req.push(Buffer.from(wire));
-        req.push(null);
+        pushWsBody(req, body, wire);
         // Install the WS-backed fetch as the request transport so the relay's
         // fetchWithTimeout lands here (lane routing, #3701).
-        void withFetchTransport(async (url, options) => {
-            signal.throwIfAborted();
-            return transport.fetch(url, { ...options, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal });
-        }, async () => {
+        void withFetchTransport(turnTransport(transport, signal), async () => {
             try {
                 await this.context.dispatch(req, res);
             } catch (error) {
@@ -1150,14 +1196,15 @@ export class ResponsesWsSession implements WsBridgeSession {
 
     onClose(code: number): void {
         this.context.log("debug", `client closed phase=${this.active ? "active" : "idle"} close_code=${code}`);
-        this.stop("client-close");
-        this.history.clear();
+        this.shutdown("client-close");
         this.context.log("debug", "client checkpoint reset reason=client-close");
     }
 
     shutdown(reason: string): void {
         this.stop(reason);
         this.history.clear();
+        this.completedId = undefined;
+        this.acknowledgedId = undefined;
     }
 }
 

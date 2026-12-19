@@ -89,6 +89,7 @@ import { prepareOpenai } from "./prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
+import { takeWsBody } from "../responses-ws-body.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -767,7 +768,17 @@ async function handleRequest(
     let bodyText: string | undefined;
     let bodyParseDeferred = false;
     let deferredMsgCount = 0;
-    if (protocol && bodyBuffer.length > 0) {
+    // The Responses WS codec has already validated the JSON and emitted
+    // these exact bytes. Reuse its isolated view, never a client header.
+    let wsImages: boolean | undefined;
+    if (protocol === "responses" && wireFamily === null) {
+        const ws = takeWsBody(req, bodyBuffer);
+        if (ws) {
+            parsed = ws.body;
+            wsImages = ws.images;
+        }
+    }
+    if (protocol && bodyBuffer.length > 0 && wsImages === undefined) {
         bodyText = bodyBuffer.toString("utf8");
         // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
         // plugin-lane resend whose conversation array the fastpath/delta lane
@@ -914,7 +925,7 @@ async function handleRequest(
     //  (#1995/#2607) can find anything — a provably image-free body skips BOTH
     //  index builds (each one re-converts the full history wire→core). The
     //  predicate over-approximates by design; see bodyMightCarryImages.
-    const bodyMayCarryImages = protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false;
+    const bodyMayCarryImages = wsImages ?? (protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false);
     // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
