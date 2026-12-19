@@ -8,7 +8,7 @@ const MAX_CALLS = 16;
 const MAX_BYTES = 256 * 1024;
 
 type Snapshot = Pick<SessionStore, "unifiedMessageIdRows" | "unifiedTailSeqs" | "unifiedMessageContentByIds">;
-type Batch = { blockId: string; rows: BiliMessage[] };
+type Batch = { rows: BiliMessage[]; claims: ReturnType<Coverage>[] };
 
 export interface GoogleSignedReplay {
     base: BiliMessage[];
@@ -56,8 +56,8 @@ function coverage(state: CompressionState): Coverage | undefined {
     };
 }
 
-function splitMatches(owners: Coverage, { rows, blockId }: Batch): boolean {
-    return rows.every((m, i) => owners(m) === (i === 0 || i === rows.length / 2 ? blockId : undefined));
+function splitMatches(owners: Coverage, { rows, claims }: Batch): boolean {
+    return rows.every((m, i) => owners(m) === claims[i]);
 }
 
 function sameRow(a: BiliMessage, b: BiliMessage): boolean {
@@ -67,13 +67,12 @@ function sameRow(a: BiliMessage, b: BiliMessage): boolean {
 }
 
 // Match the entire ordered projection, including negative evidence: neither
-// missing part may occur elsewhere under the same core id or transport id.
-function locate(view: BiliMessage[], rows: BiliMessage[], folded: boolean): number {
+// missing calls nor their results may occur elsewhere under the same ids.
+function locate(view: BiliMessage[], rows: BiliMessage[], expected = rows): number {
     const n = rows.length / 2;
     const ids = new Set(rows.map(m => baseIdOf(m.id)));
     const calls = new Set(rows.map(m => m.toolCallId));
     if (ids.size !== rows.length || calls.size !== n) return -1;
-    const expected = folded ? rows.filter((_, i) => i !== 0 && i !== n) : rows;
     let start = -1;
     let seen = 0;
     for (let i = 0; i < view.length; i++) {
@@ -173,7 +172,7 @@ export class GoogleSignedBatchError extends Error {
 
 // Proof of a broken batch is independent of the budget for restoring it.
 // Require the actual outbound first call to be an unsigned, byte-identical
-// sibling of a covered signed lead in the client's explicitly paired batch.
+// sibling of a signed lead whose call OR result was folded.
 export function checkedGoogleReplay(
     contents: GoogleContent[], source: BiliMessage[], base: BiliMessage[], plan: GoogleSignedReplay | undefined,
 ): GoogleSignedReplay {
@@ -196,10 +195,13 @@ export function checkedGoogleReplay(
                 const calls = rows.slice(0, rows.length / 2);
                 if (new Set(calls.map(m => m.toolCallId)).size !== calls.length || !calls.some(m => sameRow(m, survivor))) continue;
                 if (out.some(m => m.id === lead.id)) continue;
-                const seq = base === source ? lead.ledgerSeq : base.find(m => sameRow(m, lead))?.ledgerSeq;
-                const id = baseIdOf(lead.id);
-                if (state.blocks.some(b => b.active && ((seq !== undefined && coversStamp(b, seq))
-                    || b.effectiveMessageIds.some(raw => baseIdOf(raw) === id)))) throw new GoogleSignedBatchError();
+                for (const row of [lead, rows[calls.length]]) {
+                    const seq = base === source ? row.ledgerSeq : base.find(m => sameRow(m, row))?.ledgerSeq;
+                    const id = baseIdOf(row.id);
+                    if (state.blocks.some(b => b.active && ((seq !== undefined && coversStamp(b, seq))
+                        || b.effectiveMessageIds.some(raw => baseIdOf(raw) === id)))
+                        || state.absorbed?.some(r => r.callMessageId === row.id || r.resultMessageId === row.id)) throw new GoogleSignedBatchError();
+                }
             }
             return out;
         },
@@ -208,7 +210,7 @@ export function checkedGoogleReplay(
 
 export function planGoogleSignedReplay(
     model: string | undefined, contents: GoogleContent[], source: BiliMessage[], base: BiliMessage[],
-    state: CompressionState, sessionId: string, snapshot?: Snapshot,
+    state: CompressionState, sessionId: string, snapshot?: Snapshot, mode: "paired" | "native" = "paired",
 ): GoogleSignedReplay | undefined {
     if (source.length > MAX_MESSAGES || (base !== source && !snapshot) || !signedGemini(model, source)) return;
     try {
@@ -219,20 +221,29 @@ export function planGoogleSignedReplay(
         for (let i = 0; i < source.length; i++) {
             const first = source[i];
             if (!signedLead(first)) continue;
-            const blockId = owners(first);
-            if (!blockId) continue;
             const rows = originalBatch(contents, source, i);
             if (!rows) continue;
-            const batch = { blockId, rows };
-            if (!splitMatches(owners, batch) || !rows.slice(1, rows.length / 2).some(m => m.googleThoughtSignature === undefined)) continue;
+            const n = rows.length / 2;
+            const claims = rows.map(owners);
+            if (!claims[n] || claims.includes(null)) continue;
+            if (claims[0]) {
+                if (claims[0] !== claims[n] || claims.filter(Boolean).length !== 2
+                    || !rows.slice(1, n).some(m => m.googleThoughtSignature === undefined)) continue;
+            } else {
+                // A result id can collide after history shrinks. Prune then
+                // strips its uncovered call as an orphan, even across blocks.
+                if (mode !== "native" || claims.slice(0, n).some(Boolean)) continue;
+                const survivor = claims.slice(n).findIndex(owner => owner === undefined);
+                if (survivor < 0 || rows[survivor].googleThoughtSignature !== undefined) continue;
+            }
             if (batches.length >= MAX_BATCHES) return;
             for (const m of rows) {
                 if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget) return;
                 budget -= Buffer.byteLength(JSON.stringify(m.rawGoogleParts));
                 if (budget < 0) return;
             }
-            if (locate(source, rows, false) !== i) return;
-            batches.push(batch);
+            if (locate(source, rows) !== i) return;
+            batches.push({ rows, claims });
         }
         if (!batches.length || (snapshot && (!verifySnapshot(snapshot, sessionId, batches, base !== source ? base : undefined)
             || !batches.every(batch => splitMatches(owners, batch))))) return;
@@ -243,17 +254,21 @@ export function planGoogleSignedReplay(
                     if (view.length > MAX_MESSAGES) return view;
                     const active = coverage(current);
                     if (!active) return view;
+                    const summaries = new Set(view.filter(m => m.role === "system").map(m => m.id));
                     let out = view;
                     for (const batch of batches) {
                         if (!splitMatches(active, batch)) continue;
-                        const { blockId, rows } = batch;
+                        const { claims, rows } = batch;
                         const n = rows.length / 2;
-                        if (!view.some(m => m.role === "system" && m.id === summaryMessageId(blockId))) continue;
-                        const start = locate(out, rows, true);
+                        if (claims.some(id => id && !summaries.has(summaryMessageId(id)))) continue;
+                        const missing = (i: number) => claims[n + i % n] !== undefined;
+                        const survivors = rows.filter((_, i) => !missing(i));
+                        const start = locate(out, rows, survivors);
                         if (start < 0) continue;
                         if (out === view) out = view.slice();
-                        out.splice(start, 0, rows[0]);
-                        out.splice(start + n, 0, rows[n]);
+                        for (let i = 0; i < rows.length; i++) {
+                            if (missing(i)) out.splice(start + i, 0, rows[i]);
+                        }
                     }
                     return out;
                 } catch {

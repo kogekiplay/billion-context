@@ -57,7 +57,7 @@ function nativeReplayFor(parsed: GoogleRequestBody, model: string | undefined, s
     const snapshot = (rendered !== undefined && rendered !== msgs) || featureEnabled("snapshotRender");
     const base = rendered ?? (snapshot ? maybeSnapshotView(session, msgs, { sessionId: session.id }) : msgs);
     const plan = snapshot && base === msgs ? undefined
-        : planGoogleSignedReplay(model, parsed.contents, msgs, base, session.state, session.id, snapshot ? getStore() : undefined);
+        : planGoogleSignedReplay(model, parsed.contents, msgs, base, session.state, session.id, snapshot ? getStore() : undefined, "native");
     return checkedGoogleReplay(parsed.contents, msgs, base, plan);
 }
 
