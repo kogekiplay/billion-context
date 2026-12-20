@@ -1,19 +1,57 @@
 import type http from "node:http";
+import { StringDecoder } from "node:string_decoder";
 import { bodyMightCarryImages } from "./image-restore.js";
 
 type JsonObject = Record<string, unknown>;
 const BATCH_CHARS = 64 * 1024;
-const WS_BATCH_BYTES = 1024 * 1024;
+const BATCH_BYTES = 1024 * 1024;
 
-// Large Responses frames are mostly input[]. Decoding the entire Buffer first
+export function isResponsesStringLimitError(err: unknown): boolean {
+    return err instanceof Error && (
+        ("code" in err && err.code === "ERR_STRING_TOO_LONG") ||
+        (err instanceof RangeError && err.message === "Invalid string length")
+    );
+}
+
+// Verbatim lanes still require a single string for the relay's wire checks.
+// Bytes alone cannot decide this: UTF-8 can span chunks and decode shorter.
+export function exceedsResponsesStringLimit(data: Buffer, limit: number): boolean {
+    if (data.length <= limit) return false;
+    const decoder = new StringDecoder("utf8");
+    let chars = 0;
+    for (let i = 0; i < data.length; i += BATCH_BYTES) {
+        chars += decoder.write(data.subarray(i, i + BATCH_BYTES)).length;
+        if (chars > limit) return true;
+    }
+    return chars + decoder.end().length > limit;
+}
+
+// HTTP must check the actual JSON spelling, including escaped data URLs and
+// fields shadowed by duplicate keys. Each marker fits within one JSON string.
+export function parseLargeResponsesBody(data: Buffer): { body: unknown; images: boolean } | undefined {
+    if (data.length < BATCH_BYTES) return undefined;
+    let images = false;
+    const body = parseBatchedJson(data, text => { images ||= bodyMightCarryImages(text, "responses"); });
+    return { body, images };
+}
+
+export function parseResponsesJson(data: Buffer): unknown {
+    return data.length < BATCH_BYTES ? JSON.parse(data.toString()) : parseBatchedJson(data);
+}
+
+export { parseResponsesJson as parseWsFrame };
+
+// Large Responses bodies are mostly input[]. Decoding the entire Buffer first
 // makes one non-Latin-1 character widen the whole history to two-byte text.
 // Locate separators in UTF-8 (ASCII structural bytes never occur inside a
 // multi-byte sequence). JSON.parse still validates every key and value.
-export function parseWsFrame(data: Buffer): unknown {
-    if (data.length < WS_BATCH_BYTES) return JSON.parse(data.toString());
+function parseBatchedJson(data: Buffer, inspect?: (text: string) => void): unknown {
     let i = 0;
+    function whitespace(c: number): boolean {
+        return c === 32 || c === 9 || c === 10 || c === 13;
+    }
     function space(): void {
-        while (data[i] === 32 || data[i] === 9 || data[i] === 10 || data[i] === 13) i++;
+        while (whitespace(data[i])) i++;
     }
     function invalid(): never { throw new SyntaxError("Invalid JSON"); }
     function value(key = false): unknown {
@@ -33,7 +71,11 @@ export function parseWsFrame(data: Buffer): unknown {
             else if (c === 91 || c === 123) depth++;
             else if (c === 93 || c === 125) depth--;
         }
-        return JSON.parse(data.toString("utf8", start, i));
+        let end = i;
+        while (end > start && whitespace(data[end - 1])) end--;
+        const text = data.toString("utf8", start, end);
+        inspect?.(text);
+        return JSON.parse(text);
     }
     function input(): unknown[] {
         const items: unknown[] = [];
@@ -44,13 +86,19 @@ export function parseWsFrame(data: Buffer): unknown {
                 items.push(value());
                 if (data[i] !== 44) break;
                 i++;
+                space();
             }
         }
         if (data[i++] !== 93) invalid();
         return items;
     }
     space();
-    if (data[i] !== 123) return JSON.parse(data.toString());
+    if (data[i] !== 123) {
+        const root = data[i] === 91 ? input() : value();
+        space();
+        if (i !== data.length) invalid();
+        return root;
+    }
     i++;
     space();
     const result: JsonObject = {};
@@ -65,6 +113,7 @@ export function parseWsFrame(data: Buffer): unknown {
             space();
             if (data[i] !== 44) break;
             i++;
+            space();
         }
     }
     if (data[i++] !== 125) invalid();
@@ -134,7 +183,7 @@ export function encodeWsBody(body: JsonObject, limit: number): WsEnvelope {
         prefix += ",";
     }
     write(prefix.slice(0, -1) + "}");
-    return { chunks, bytes, images, input: bytes >= WS_BATCH_BYTES && batches.length ? new BufferedWsInput(batches) : undefined };
+    return { chunks, bytes, images, input: bytes >= BATCH_BYTES && batches.length ? new BufferedWsInput(batches) : undefined };
 }
 
 // The pipeline mutates JSON containers. Copy them, including nested tool

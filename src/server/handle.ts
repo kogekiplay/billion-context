@@ -1,6 +1,7 @@
 // #1440 P2 cut 3: proxy request pipeline (handle) extracted verbatim from src/server.ts — pure move, zero behavior change.
 
 import http from "node:http";
+import { constants as bufferConstants } from "node:buffer";
 import { Readable } from "node:stream";
 import fs from "node:fs";
 import path from "node:path";
@@ -89,7 +90,7 @@ import { prepareOpenai } from "./prepare-openai.js";
 import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
-import { takeWsBody } from "../responses-ws-body.js";
+import { exceedsResponsesStringLimit, isResponsesStringLimitError, parseLargeResponsesBody, parseResponsesJson, takeWsBody } from "../responses-ws-body.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
 import { bodyDumpEnabled, isModelDiscoveryPath, isV1InternalControlPlanePath, logDumpFailure, logUnrecognizedPath } from "./observability.js";
 import { yieldToEventLoop } from "../yield-loop.js";
@@ -359,6 +360,26 @@ function hasNonEmptyHeader(h: Record<string, unknown>, name: string): boolean {
     if (Array.isArray(v)) return v.some((x) => typeof x === "string" && x.length > 0);
     return false;
 }
+
+function rejectResponsesStringLimit(res: http.ServerResponse, stage: "parse" | "prepare"): void {
+    const subject = stage === "parse" ? "A Responses JSON field or input item" : "The prepared Responses payload";
+    const message = `${subject} exceeds the local Node.js string length limit. The request was not forwarded.`;
+    res.writeHead(413, { "content-type": "application/json", "x-bili-retryable": "false" });
+    res.end(JSON.stringify({ error: { type: "request_too_large", code: "responses_string_too_long", stage, message, retryable: false } }));
+}
+
+// Side requests bypass the prepare lock (and its 413 handler). Keep the catch
+// around serialization only, before any rewritten body can reach the relay.
+export function serializeSideBody(body: unknown, nativeResponses: boolean, res: http.ServerResponse): Buffer | undefined {
+    try {
+        return Buffer.from(JSON.stringify(body));
+    } catch (err) {
+        if (!nativeResponses || !isResponsesStringLimitError(err)) throw err;
+        rejectResponsesStringLimit(res, "prepare");
+        return undefined;
+    }
+}
+
 async function handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -768,17 +789,32 @@ async function handleRequest(
     let bodyText: string | undefined;
     let bodyParseDeferred = false;
     let deferredMsgCount = 0;
-    // The Responses WS codec has already validated the JSON and emitted
-    // these exact bytes. Reuse its isolated view, never a client header.
-    let wsImages: boolean | undefined;
-    if (protocol === "responses" && wireFamily === null) {
-        const ws = takeWsBody(req, bodyBuffer);
-        if (ws) {
-            parsed = ws.body;
-            wsImages = ws.images;
+    // Prefer the byte-checked WS handoff. For large native HTTP requests,
+    // parse the decoded bytes in place, after all admission checks.
+    const nativeResponses = protocol === "responses" && wireFamily === null;
+    let responsesImages: boolean | undefined;
+    if (nativeResponses) {
+        try {
+            const view = takeWsBody(req, bodyBuffer) ?? parseLargeResponsesBody(bodyBuffer);
+            if (view) {
+                parsed = view.body;
+                responsesImages = view.images;
+            }
+        } catch (err) {
+            if (isResponsesStringLimitError(err)) return rejectResponsesStringLimit(res, "parse");
+            if (!(err instanceof SyntaxError)) throw err;
+            // Same malformed-JSON lane as below. Never retry with a whole-body string.
+            responsesImages = false;
         }
     }
-    if (protocol && bodyBuffer.length > 0 && wsImages === undefined) {
+    // Only check bytes actually headed to a verbatim lane. The normal lane
+    // can fold a much larger inbound history into a small outbound string.
+    const rejectOversizedPassthrough = (body: Buffer): boolean => {
+        if (!nativeResponses || !exceedsResponsesStringLimit(body, bufferConstants.MAX_STRING_LENGTH)) return false;
+        rejectResponsesStringLimit(res, "prepare");
+        return true;
+    };
+    if (protocol && bodyBuffer.length > 0 && responsesImages === undefined) {
         bodyText = bodyBuffer.toString("utf8");
         // #7398 perf: a multi-MiB OpenAI body on the pf handshake is a
         // plugin-lane resend whose conversation array the fastpath/delta lane
@@ -925,7 +961,7 @@ async function handleRequest(
     //  (#1995/#2607) can find anything — a provably image-free body skips BOTH
     //  index builds (each one re-converts the full history wire→core). The
     //  predicate over-approximates by design; see bodyMightCarryImages.
-    const bodyMayCarryImages = wsImages ?? (protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false);
+    const bodyMayCarryImages = responsesImages ?? (protocol !== null && bodyText !== undefined ? bodyMightCarryImages(bodyText, protocol) : false);
     // #5403/#5418: the plugin full-resend watermark fastpath (prepare-openai) needs
     // the raw body text. #4753 released it unconditionally, which silently disabled
     // the fastpath (its bodyText !== undefined gate could never fire). Keep the text
@@ -1030,6 +1066,7 @@ async function handleRequest(
         // verbatim here would skip all of that.
         const responsesOwnsShape = protocol === "responses" && (responsesCompact || typeof p?.previous_response_id === "string");
         if (!envelopeConversation && !responsesOwnsShape && noVendorConversation) {
+            if (rejectOversizedPassthrough(bodyBuffer)) return;
             const relayKey = `${upstreamOrigin}${urlPath}`;
             if (!nonConversationRelayWarned.has(relayKey)) {
                 nonConversationRelayWarned.add(relayKey);
@@ -1938,6 +1975,7 @@ async function handleRequest(
                 // it verbatim (same raw relay as the #1117 passthrough) so
                 // the search backend keeps working instead of hard-400ing.
                 if (protocol === "responses" && isResponsesServerToolSingleShot(parsed)) {
+                    if (rejectOversizedPassthrough(bodyBuffer)) return;
                     log("info", `single-shot server-tool Responses call — no conversation identity possible; forwarding verbatim (#6548): ${maskUrlForLog(req.url ?? "")}`);
                     await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, googleModel ?? vertexModel);
                     return;
@@ -3054,15 +3092,19 @@ async function handleRequest(
             log("info", `[${session.id}] side request (${sideReason}) → passthrough + tag strip only, kernel state untouched`);
             // #1897: a demoted request was mutated (tools stripped) — re-serialize
             // the parsed body so the leak is actually gone from the wire.
-            let sideBody = scrubAnthropicPck(protocol, demotedSide ? Buffer.from(JSON.stringify(parsed)) : bodyBuffer, log);
+            let sideRewrite = demotedSide ? parsed : undefined;
             const sideInput = (parsed as ResponsesRequestBody).input;
             if (protocol === "responses" && Array.isArray(sideInput)) {
                 const { items, replaced, dropped } = replaceBiliCompactionItems(sideInput);
                 if (replaced + dropped > 0) {
-                    sideBody = Buffer.from(JSON.stringify({ ...parsed, input: items }));
+                    sideRewrite = { ...parsed, input: items };
                     log("info", `[${session.id}] side request normalized bili compaction handoffs (replaced=${replaced}, dropped=${dropped})`);
                 }
             }
+            const sideWire = sideRewrite === undefined ? bodyBuffer : serializeSideBody(sideRewrite, nativeResponses, res);
+            if (!sideWire) return;
+            let sideBody = scrubAnthropicPck(protocol, sideWire, log);
+            if (rejectOversizedPassthrough(sideBody)) return;
             sideBody = scrubCompatDrop(sideBody, compatDropPaths, log);
             sideBody = scrubMsgIdFields(sideBody, log);
             // #6880 + envelope (egressplane gate finding 2026-12-05): a side
@@ -3081,12 +3123,18 @@ async function handleRequest(
                 // would resurrect them (the #6539/#1757 contract — bili-internal
                 // fields never reach the upstream).
                 let cur: unknown = parsed;
-                try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
+                if (nativeResponses) {
+                    cur = parseResponsesJson(sideBody);
+                } else {
+                    try { cur = JSON.parse(sideBody.toString("utf8")); } catch { /* sideBody unparseable: keep the pre-scrub object */ }
+                }
                 if (cur !== null && typeof cur === "object" && !Array.isArray(cur)) {
                     const stripped = { ...(cur as Record<string, unknown>) };
                     delete stripped["x_bili_env"];
                     delete stripped["x_bili_system"];
-                    sideBody = Buffer.from(JSON.stringify(stripped));
+                    const encoded = serializeSideBody(stripped, nativeResponses, res);
+                    if (!encoded) return;
+                    sideBody = encoded;
                     log("warn", `[${session.id}] side request carried the envelope field — stripped before relay (no vendor conversation left; the upstream rejects it by design)`);
                 }
             }
@@ -3673,7 +3721,7 @@ async function handleRequest(
                     // runPrepare may have mutated parsed before failing to forge.
                     // Normalize the original wire input only: fc_bili_* records
                     // are local summaries, not valid upstream compaction items.
-                    const original = JSON.parse(bodyBuffer.toString("utf8")) as ResponsesRequestBody;
+                    const original = parseResponsesJson(bodyBuffer) as ResponsesRequestBody;
                     const { items, replaced, dropped } = replaceBiliCompactionItems(Array.isArray(original.input) ? original.input : []);
                     const normalized = replaced + dropped > 0;
                     const forwardBody = normalized ? Buffer.from(JSON.stringify({ ...original, input: items })) : bodyBuffer;
@@ -3912,7 +3960,19 @@ async function handleRequest(
                             Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(",") : String(v)])),
                         );
                         const hdrText = Object.entries(hdrs).map(([k, v]) => `${k}: ${v}`).join("\n");
-                        fs.writeFileSync(path.join(rawDir, `${Date.now()}-${safeSessionId(session.id)}-INCOMING.txt`), `${DUMP_PLAINTEXT_BANNER}\n${req.method} ${maskUrlsInText(req.url ?? "")}\n${hdrText}\n\n${bodyBuffer.toString("utf8")}`);
+                        const dumpPath = path.join(rawDir, `${Date.now()}-${safeSessionId(session.id)}-INCOMING.txt`);
+                        const preamble = `${DUMP_PLAINTEXT_BANNER}\n${req.method} ${maskUrlsInText(req.url ?? "")}\n${hdrText}\n\n`;
+                        if (responsesImages !== undefined) {
+                            const fd = fs.openSync(dumpPath, "w");
+                            try {
+                                fs.writeFileSync(fd, preamble);
+                                fs.writeFileSync(fd, bodyBuffer);
+                            } finally {
+                                fs.closeSync(fd);
+                            }
+                        } else {
+                            fs.writeFileSync(dumpPath, preamble + bodyBuffer.toString("utf8"));
+                        }
                         gcDumpDirIfConfigured(rawDir);
                     } catch (err) { logDumpFailure("INCOMING dump", err); }
                 }
@@ -3966,6 +4026,7 @@ async function handleRequest(
                 // bili shipping the re-signer. Passthrough settings are inert
                 // for those schemes.
                 if (guardScheme === APIG_RESIGN_SCHEME && guardResign.passthrough) {
+                    if (rejectOversizedPassthrough(bodyBuffer)) return;
                     clearSignedRefusal(guardScheme);
                     log("warn", `[signed-passthrough] built-in-scheme request without a working re-sign arm forwarded byte-untouched, no compression (#1884 escape hatch via resign["sdk-hmac-sha256"].passthrough / BILI_RESIGN_PASSTHROUGH — the user has acknowledged this link runs uncompressed)`);
                     forwarded = true;
@@ -3999,6 +4060,10 @@ async function handleRequest(
             try {
                 pendingForward = await withSessionLock(session, () => runPreparedPipeline!(true));
             } catch (err) {
+                if (nativeResponses && isResponsesStringLimitError(err)
+                    && !res.headersSent && !res.destroyed && !res.writableEnded) {
+                    return rejectResponsesStringLimit(res, "prepare");
+                }
                 if (err instanceof DeltaReanchorError && !res.destroyed && !res.writableEnded) {
                     log("warn", `[${session.id}] watermark delta re-anchor 400 (${err.reason}) — client resends in full form`);
                     res.writeHead(400, { "content-type": "application/json", [MSGID_MODE_HEADER]: "full" });
@@ -4008,6 +4073,8 @@ async function handleRequest(
                 throw err;
             }
             if (pendingForward) {
+                if (!pendingForward.prepared?.codexForge && Buffer.isBuffer(pendingForward.body)
+                    && rejectOversizedPassthrough(pendingForward.body)) return;
                 forwarded = true;
                 // #8100: hand the inbound body-msgid count to the egress_debug
                 // ids plane. `stampedInboundMsgIds` is the CLIENT's original
@@ -4077,6 +4144,7 @@ async function handleRequest(
         }
     }
     if (!prepared && !forwarded) {
+        if (rejectOversizedPassthrough(bodyBuffer)) return;
         if (protocol === null && !opts.passthrough && !routePassthrough && !isModelDiscoveryPath(urlPath) && !isV1InternalControlPlanePath(urlPath)) {
             // A declared model endpoint (src/model-endpoints.ts) is by definition
             // a recognized URL — GET/HEAD probes or empty-body POSTs against it

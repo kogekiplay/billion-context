@@ -15,6 +15,7 @@ import { yieldToEventLoop } from "../yield-loop.js";
 import { buildDecisionPrompt, buildDirectiveText, consumeFallback, ladderMode, resolveDecisionRange, stripDecisionReasoningFields, type DecideConfig } from "../nudge-decide.js";
 import { excludeDeadRefRanges } from "../acp-status.js";
 import { mergeAdjacentConfigurationUpdates, patchResponsesInputWithToolImages as patchResponsesInput, responsesToCoreWithToolImages as responsesToCore } from "../responses-tool-output.js";
+import { isResponsesStringLimitError } from "../responses-ws-body.js";
 import { dropWhitespaceResponsesMessages, normalizeResponsesMessageItems, sanitizeResponsesInputIds } from "../loop/adapter-responses.js";
 import { METADATA_LAST_RESPONSES_MODE, noteCanonicalSystemFingerprint, reconcileFoldCoverage, noteSystemPromptFingerprint, resolveFoldReconcileMode } from "../fold-reconcile.js";
 import { buildAnchoredView, maybeSnapshotView, noteAnchoredRender, SnapshotAnchorFallbackError, wsAnchoredPayload } from "./snapshot-render.js";
@@ -58,6 +59,21 @@ import { pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressRids } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
+
+// Match defaultCountTokens(JSON.stringify(input)) without joining the history.
+// Count brackets and commas, and round the non-CJK total only once.
+export function estimateResponsesForgeInput(input: unknown): number {
+    if (!Array.isArray(input)) return defaultCountTokens(typeof input === "string" ? input : JSON.stringify(input ?? ""));
+    let chars = 2 + Math.max(0, input.length - 1);
+    let cjk = 0;
+    const cjkChar = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
+    for (const item of input) {
+        const text = JSON.stringify(item) ?? "null";
+        chars += text.length;
+        while (cjkChar.test(text)) cjk++;
+    }
+    return cjk + Math.ceil((chars - cjk) / 4);
+}
 
 export async function prepareResponses(
     parsed: ResponsesRequestBody,
@@ -813,6 +829,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // forward below would send the CLIENT'S bytes, which the ruling
         // forbids (the openai lane already rethrows this exact error).
         if (err instanceof EgressAuthorityRejectError) throw err;
+        if (isResponsesStringLimitError(err)) throw err;
         log("warn", `[${sessionId}] kernel transform failed, forwarding unchanged: ${String(err)}`);
         processedMessages = [];
     }
@@ -842,7 +859,7 @@ reconcileFoldCoverage(session, msgs, { mode: foldMode, sessionId, log, markerStr
         // usage we mint here must not read as an empty context: fall back to
         // estimating the payload itself when lastInputTokens is stale/zero.
         // The reply honors parsed.stream (JSON body when not streaming).
-        const est = defaultCountTokens(typeof parsed.input === "string" ? parsed.input : JSON.stringify(parsed.input ?? ""));
+        const est = estimateResponsesForgeInput(parsed.input);
         const total = Math.max(session.stats.lastInputTokens, est, 1);
         codexForge = compactForm === "trigger"
             ? {
@@ -1092,6 +1109,7 @@ export function prepareResponsesCompact(
         session.state = prevState;
         session.contentStore = prevStore;
         session.contentStoreDirty = prevStoreDirty;
+        if (isResponsesStringLimitError(err)) throw err;
         log("warn", `[${session.id}] codex compact forge failed (${String(err)}); passing through to upstream`);
         return base;
     }
