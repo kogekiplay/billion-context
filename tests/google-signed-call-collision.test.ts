@@ -29,7 +29,7 @@ function exchange(id: string, input = id, output = id) {
     };
 }
 
-function fixture(full = false) {
+function fixture(full = false, space = false) {
     const body: GoogleRequestBody = { contents: [{ role: "user", parts: [{ text: "start" }] }] };
     const parallel = full ? 30 : 1;
     const singles = full ? 49 : 0;
@@ -38,7 +38,10 @@ function fixture(full = false) {
         const calls: GooglePart[] = pairs.map(p => p.call);
         const results: GooglePart[] = pairs.map(p => p.result);
         calls[0].thoughtSignature = `synthetic-${i}`;
-        if (full && i >= parallel - 3 && i < parallel) {
+        if (space && i === parallel - 1) {
+            if (full) body.contents.push({ role: "user", parts: [{ text: "last parallel lookup" }] });
+            calls.unshift({ text: " " });
+        } else if (full && i >= parallel - 3 && i < parallel) {
             results[0].functionResponse!.parts = [{ inlineData: { mimeType: "image/png", data: "QQ==" } }];
         }
         body.contents.push({ role: "model", parts: calls }, { role: "model", parts: results });
@@ -51,11 +54,14 @@ function fixture(full = false) {
     const state = core.processTurn({ messages: msgs, state: createInitialState(), config, tokenCount: 0 }).state;
     session.state = state;
     // Previously folded exchanges have distinct transport IDs. Only the
-    // first two leads' calls and the first group's last response repeat.
+    // first two leads' calls and the first group's last response repeat
+    // in the full baseline. The prefix case also collides on space and lead.
     const blocks = Array.from({ length: 8 }, (_, i): CompressionBlock => {
         const pairs = i === 4 ? [exchange("old-a", "new-0-0"), exchange("old-b", "new-1-0")]
-            : [exchange(`old-${i}`, undefined, i === 2 ? "new-0-2" : undefined)];
+            : [exchange(`old-${i}`, space && full && i === 1 ? "new-29-0" : undefined,
+                i === 2 && (!space || full) ? "new-0-2" : undefined)];
         const old = googleToCore({ contents: [
+            ...(space && i === 0 ? [{ role: "model", parts: [{ text: " " }] }] : []),
             { role: "model", parts: pairs.map(p => p.call) }, { role: "model", parts: pairs.map(p => p.result) },
         ] }).msgs;
         const ids = [...old.map(m => m.id), msgs[msgs.length - 1 - anchors.length + i].id];
@@ -97,8 +103,8 @@ test("the two call collisions restore three pairs without changing summaries, su
     assert.ok(JSON.stringify([f.body, f.msgs, f.state]) === before);
 });
 
-test("unwrapped CloudCode preserves both batches on count, generation and the next round", async t => {
-    const f = fixture(true);
+for (const space of [false, true]) test(`unwrapped CloudCode preserves batches on count, generation and the next round (space=${space})`, async t => {
+    const f = fixture(true, space);
     const expected = toolGroups(f.body);
     const sent: GoogleRequestBody[] = [];
     let rounds = 0;
@@ -128,10 +134,13 @@ test("unwrapped CloudCode preserves both batches on count, generation and the ne
     if (!proxy.listening) await once(proxy, "listening");
     t.after(() => proxy.close());
     const url = `http://127.0.0.1:${(proxy.address() as { port: number }).port}/bili/${origin}/v1internal:`;
-    for (const [method, retired] of [["countTokens", true], ["countTokens", false], ["streamGenerateContent?alt=sse", false]] as const) {
+    for (const [method, retired] of [
+        ["countTokens", true], ["streamGenerateContent?alt=sse", true],
+        ["countTokens", false], ["streamGenerateContent?alt=sse", false],
+    ] as const) {
         const session = getSession(`collision-${method}-${retired}`, { protocol: "google", upstreamOrigin: origin });
         session.state = structuredClone(f.state);
-        if (retired) session.state.blocks[4].retired = true;
+        if (retired) session.state.blocks[space ? 0 : 4].retired = true;
         const response = await fetch(url + method, {
             method: "POST", headers: { "content-type": "application/json", "x-acp-session": session.id },
             body: JSON.stringify({ model, requestType: "agent", request: f.body }),
@@ -151,8 +160,125 @@ test("unwrapped CloudCode preserves both batches on count, generation and the ne
     for (const request of sent) {
         assert.ok(JSON.stringify(toolGroups(request).slice(0, expected.length)) === JSON.stringify(expected));
         const wire = JSON.stringify(request.contents);
+        if (space) assert.ok(!request.contents.some(c => c.parts.some(p => p.text === " ")));
         assert.ok(f.blocks.every(b => wire.includes(b.summary)));
         assert.ok(!wire.includes("folded text"));
+    }
+});
+
+test("a covered CloudCode space is evidence only, never reinserted with the current signed pair", () => {
+    const f = fixture(false, true);
+    const [, space, a, b, c, ra, rb, rc] = f.msgs;
+    assert.deepEqual(f.msgs.slice(1, 8).map(m => f.blocks.findIndex(owner => owner.effectiveMessageIds.includes(m.id))),
+        [0, 4, -1, -1, -1, -1, -1]);
+    assert.equal(space.wireIndex, a.wireIndex);
+    assert.equal(space.rawGoogleParts?.[0], f.body.contents[1].parts[0]);
+    const view = f.fold();
+    assert.deepEqual(view.filter(m => m.toolCallId), [b, c, rb, rc]);
+    const before = JSON.stringify([f.body, f.msgs, f.state, view]);
+    assert.equal(f.plan(false), undefined);
+    assert.equal(f.plan(true, "paired"), undefined);
+    assert.throws(() => prepareGoogleCountTokens(f.body, core, config, () => {}, f.session, model), GoogleSignedBatchError);
+    const plan = f.plan();
+    assert.equal(plan?.expectedPairs, 1);
+    const replay = checkedGoogleReplay(f.body.contents, f.msgs, f.msgs, plan);
+    const restored = replay.apply(view, f.state);
+    assert.deepEqual(restored.filter(m => m.toolCallId), [a, b, c, ra, rb, rc]);
+    assert.deepEqual(restored.filter(m => m !== a && m !== ra), view);
+    assert.ok(view.every(m => restored.includes(m)));
+    assert.ok(!restored.some(m => m.id === space.id));
+    assert.equal(replay.apply(restored, f.state), restored);
+    assert.equal(JSON.stringify([f.body, f.msgs, f.state, view]), before);
+});
+
+test("space replay requires the exact wire, neighboring roles, pure parts and unique transport IDs", () => {
+    for (const reason of ["tab", "double", "NBSP", "text", "thought", "extra", "signed space", "another space",
+        "separate space", "split calls", "split results", "model before", "tool after", "implicit after", "implicit call", "user result",
+        "implicit result", "extra call", "extra result", "mixed call", "mixed result", "nested", "unsigned", "sentinel",
+        "signed tail", "missing", "duplicate", "reused", "name"]) {
+        const f = fixture(false, true);
+        const [before, calls, answers, after] = f.body.contents;
+        const [space, a, , c] = calls.parts;
+        const [ra, rb] = answers.parts;
+        if (reason === "tab") space.text = "\t";
+        if (reason === "double") space.text = "  ";
+        if (reason === "NBSP") space.text = "\u00a0";
+        if (reason === "text") space.text = "x";
+        if (reason === "thought") space.thought = true;
+        if (reason === "extra") space.thought = false;
+        if (reason === "signed space") space.thoughtSignature = "other";
+        if (reason === "another space") calls.parts.unshift({ text: " " });
+        if (reason === "separate space") f.body.contents.splice(1, 0, { role: "model", parts: calls.parts.splice(0, 1) });
+        if (reason === "split calls") f.body.contents.splice(2, 0, { role: "model", parts: calls.parts.splice(2) });
+        if (reason === "split results") f.body.contents.splice(3, 0, { role: "model", parts: answers.parts.splice(1) });
+        if (reason === "model before") before.role = "model";
+        if (reason === "tool after") after.parts = [exchange("other").result];
+        if (reason === "implicit after") delete after.role;
+        if (reason === "implicit call") delete calls.role;
+        if (reason === "user result") answers.role = "user";
+        if (reason === "implicit result") delete answers.role;
+        if (reason === "extra call") c.extra = true;
+        if (reason === "extra result") rb.extra = true;
+        if (reason === "mixed call") calls.parts.push({ text: "other" });
+        if (reason === "mixed result") answers.parts.push({ text: "other" });
+        if (reason === "nested") Object.assign(ra.functionResponse!, { extra: true });
+        if (reason === "unsigned") delete a.thoughtSignature;
+        if (reason === "sentinel") a.thoughtSignature = "skip_thought_signature_validator";
+        if (reason === "signed tail") c.thoughtSignature = "other";
+        if (reason === "missing") delete ra.functionResponse!.id;
+        if (reason === "duplicate") rb.functionResponse!.id = ra.functionResponse!.id;
+        if (reason === "reused") f.body.contents.push({ role: "model", parts: [a] });
+        if (reason === "name") rb.functionResponse!.name = "other";
+        const { msgs } = googleToCore(f.body);
+        f.blocks[0].effectiveMessageIds = [msgs[1].id];
+        assert.equal(planGoogleSignedReplay(model, f.body.contents, msgs, msgs, f.state, f.session.id,
+            undefined, "native", true), undefined, reason);
+    }
+});
+
+test("space proof rejects core mismatches, stale owners and residual projections before every encode", () => {
+    const f = fixture(false, true);
+    const [, space, a, b, , ra] = f.msgs;
+    const view = f.fold();
+    const plan = f.plan()!;
+    const checked = checkedGoogleReplay(f.body.contents, f.msgs, f.msgs, plan);
+    for (const change of [{ rawGoogleParts: structuredClone(space.rawGoogleParts) }, { text: "" }, { wireIndex: 0 },
+        { role: "user" }, { contentType: "reasoning" }, { googleThoughtSignature: "other" }, { toolName: "other" },
+        { rawGoogleParts: [space.rawGoogleParts![0], { text: " " }] }]) {
+        f.msgs[1] = { ...space, ...change } as BiliMessage;
+        assert.equal(f.plan(), undefined);
+    }
+    f.msgs[1] = space;
+    const at = view.indexOf(b);
+    assert.ok(at >= 0);
+    for (const bad of [
+        view.filter(m => m.id !== summaryMessageId(f.blocks[0].blockId)),
+        view.filter(m => m.id !== summaryMessageId(f.blocks[4].blockId)),
+        [...view, { ...space, id: space.id + "#0", wireIndex: 99 }],
+        [...view, { ...space, id: "other" }], [...view, ra],
+        [...view.slice(0, at), space, ...view.slice(at)],
+        [...view.slice(0, at), { ...space, id: "other", wireIndex: 99 }, ...view.slice(at)],
+        [...view.slice(0, at + 4), { ...ra, id: "other", toolCallId: "other", wireIndex: 99 }, ...view.slice(at + 4)],
+    ]) {
+        assert.equal(plan.apply(bad, f.state), bad);
+        assert.throws(() => checked.apply(bad, f.state), GoogleSignedBatchError);
+    }
+    for (const reason of ["inactive", "retired", "expanded", "conflict", "same block", "absorbed", "result", "sibling"]) {
+        const g = fixture(false, true);
+        if (reason === "inactive") g.blocks[0].active = false;
+        if (reason === "retired") g.blocks[0].retired = true;
+        if (reason === "expanded") g.blocks[0].expanded = true;
+        if (reason === "conflict") g.blocks[1].effectiveMessageIds.push(space.id + "#1");
+        if (reason === "same block") {
+            g.blocks[0].effectiveMessageIds = [];
+            g.blocks[4].effectiveMessageIds.push(space.id);
+        }
+        if (reason === "absorbed") g.state.absorbed = [{ toolCallId: a.toolCallId!, callMessageId: space.id,
+            resultMessageId: "other", summary: "", tokensReclaimed: 0, createdAt: 1 }];
+        if (reason === "result") g.blocks[4].effectiveMessageIds.push(ra.id);
+        if (reason === "sibling") g.blocks[4].effectiveMessageIds.push(b.id);
+        assert.equal(g.plan(), undefined, reason);
+        assert.throws(() => checked.apply(view, g.state), GoogleSignedBatchError, reason);
     }
 });
 
@@ -240,8 +366,8 @@ test("a half-pair, a damaged survivor or a missing owner summary vetoes the enti
     assert.throws(() => checked.apply(view, f.state), GoogleSignedBatchError);
 });
 
-test("snapshot replay requires the current call and response even when only the call is covered", () => {
-    const f = fixture();
+for (const space of [false, true]) test(`snapshot replay requires each original including covered rows (space=${space})`, () => {
+    const f = fixture(false, space);
     const rows = f.msgs.map((m, seq) => ({ seq, msgId: m.id, role: m.role, kind: m.contentType, content: JSON.stringify(m) }));
     const rendered = f.msgs.map((m, seq) => ({ ...m, ledgerSeq: seq + 1 }));
     const plan = () => planGoogleSignedReplay(model, f.body.contents, f.msgs, rendered, f.state, f.session.id, {
@@ -249,10 +375,63 @@ test("snapshot replay requires the current call and response even when only the 
         unifiedMessageIdRows: () => rows,
         unifiedMessageContentByIds: (_, ids) => rows.filter(r => ids.includes(r.msgId)),
     }, "native", true);
-    assert.ok(plan());
-    for (const index of [1, 4]) {
+    const replay = plan();
+    assert.ok(replay);
+    for (const index of space ? [1, 2, 5] : [1, 4]) {
         rows[index].content = JSON.stringify({ ...f.msgs[index], toolCallId: "obsolete" });
         assert.ok(!plan());
         rows[index].content = JSON.stringify(f.msgs[index]);
+    }
+    if (!space) return;
+    const view = f.fold().map(m => m.role === "system" ? m : rendered.find(r => r.id === m.id)!);
+    const restored = replay.apply(view, f.state);
+    assert.deepEqual(restored.filter(m => m.toolCallId), rendered.slice(2, 8));
+    assert.ok(!restored.some(m => m.id === f.msgs[1].id));
+    const [prefix] = rows.splice(1, 1);
+    assert.equal(plan(), undefined);
+    rows.splice(2, 0, prefix);
+    assert.equal(plan(), undefined);
+    rows.splice(2, 1);
+    rows.splice(1, 0, prefix);
+    rendered[1].ledgerSeq++;
+    assert.equal(plan(), undefined);
+    rendered[1].ledgerSeq--;
+    f.blocks[3].startSeq = f.blocks[3].endSeq = 2;
+    assert.equal(plan(), undefined);
+    assert.equal(replay.apply(view, f.state), view);
+});
+
+test("an unprovable space batch cannot cancel the ordinary repairs or bypass the final refusal", () => {
+    for (const reason of ["budget", "projection", "snapshot", "read error", "view error"]) {
+        const f = fixture(true, true);
+        const space = f.msgs.find(m => m.text === " ")!;
+        const lead = f.msgs[f.msgs.indexOf(space) + 1];
+        if (reason === "budget") {
+            const part = lead.rawGoogleParts![0] as GooglePart;
+            part.thoughtSignature = lead.googleThoughtSignature = "x".repeat(256 * 1024);
+        }
+        if (reason === "projection") f.msgs.push({ ...space, wireIndex: 999, id: space.id + "#0" });
+        const rows = f.msgs.map((m, seq) => ({ seq, msgId: m.id, role: m.role, kind: m.contentType, content: JSON.stringify(m) }));
+        const snapshot = reason === "snapshot" || reason === "read error";
+        const plan = !snapshot ? f.plan() : planGoogleSignedReplay(model, f.body.contents, f.msgs, f.msgs, f.state, f.session.id, {
+            unifiedTailSeqs: () => rows.map(r => r.seq),
+            unifiedMessageIdRows: () => rows,
+            unifiedMessageContentByIds: (_, ids) => {
+                if (reason === "read error" && ids.includes(space.id)) throw new Error("unreadable");
+                return rows.filter(r => ids.includes(r.msgId) && r.msgId !== space.id);
+            },
+        }, "native", true);
+        assert.equal(plan?.planned, reason === "view error" ? 3 : 2, reason);
+        assert.equal(plan?.expectedPairs, reason === "view error" ? 4 : 3, reason);
+        const view = f.fold().map(m => !snapshot || m.role === "system" ? m
+            : { ...m, ledgerSeq: rows.find(r => r.msgId === m.id)!.seq + 1 });
+        if (reason === "view error") {
+            const i = view.findIndex(m => m.toolCallId === "new-29-1");
+            const part = view[i].rawGoogleParts![0] as GooglePart;
+            view[i] = { ...view[i], rawGoogleParts: [{ ...part, toJSON() { throw new Error("broken projection"); } }] };
+        }
+        assert.equal(plan.apply(view, f.state).length, view.length + 6, reason);
+        const checked = checkedGoogleReplay(f.body.contents, f.msgs, f.msgs, plan);
+        assert.throws(() => checked.apply(view, f.state), GoogleSignedBatchError, reason);
     }
 });

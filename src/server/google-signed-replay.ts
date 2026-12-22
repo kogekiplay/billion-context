@@ -13,6 +13,12 @@ const MAX_BYTES = 256 * 1024;
 type Snapshot = Pick<SessionStore, "unifiedMessageIdRows" | "unifiedTailSeqs" | "unifiedMessageContentByIds">;
 type Batch = { rows: BiliMessage[]; claims: ReturnType<Coverage>[]; missing: Set<string> };
 
+// The folded space participates in source, coverage and snapshot checks.
+// Only the tools can survive or be restored.
+function toolRows(rows: BiliMessage[]): BiliMessage[] {
+    return rows[0].contentType === "text" ? rows.slice(1) : rows;
+}
+
 // The planner returns undefined on rejection. Pass its fixed-size counters
 // to checkedGoogleReplay even in that case. The key is the request-local
 // googleToCore array. Never retain a request, ID or user string in the value.
@@ -96,11 +102,11 @@ function locate(view: BiliMessage[], rows: BiliMessage[], counts: Counts, expect
         reject(counts, reason);
         return -1;
     };
-    const n = rows.length / 2;
+    const tools = toolRows(rows);
     const ids = new Set(rows.map(m => baseIdOf(m.id)));
-    const calls = new Set(rows.map(m => m.toolCallId));
+    const calls = new Set(tools.map(m => m.toolCallId));
     const wires = new Set(rows.map(m => m.wireIndex));
-    if (ids.size !== rows.length || calls.size !== n) return fail(current ? "viewIdentity" : "sourceIdentity");
+    if (ids.size !== rows.length || calls.size !== tools.length / 2) return fail(current ? "viewIdentity" : "sourceIdentity");
     let start = -1;
     let seen = 0;
     for (let i = 0; i < view.length; i++) {
@@ -129,7 +135,7 @@ function locate(view: BiliMessage[], rows: BiliMessage[], counts: Counts, expect
 
 // A rendered snapshot omits covered rows. Require the same live, unique,
 // contiguous rows in its transcript BEFORE this request can update the store.
-function verifySnapshot(store: Snapshot, sessionId: string, batches: Batch[], rendered?: BiliMessage[]): boolean {
+function verifySnapshot(store: Snapshot, sessionId: string, batches: Batch[], budget: { stored: number }, rendered?: BiliMessage[]): boolean {
     const tail = store.unifiedTailSeqs(sessionId);
     if (!tail || tail.length > MAX_MESSAGES || new Set(tail).size !== tail.length) return false;
     const ids = batches.flatMap(b => b.rows.map(m => m.id));
@@ -155,12 +161,11 @@ function verifySnapshot(store: Snapshot, sessionId: string, batches: Batch[], re
     const stored = store.unifiedMessageContentByIds(sessionId, ids);
     if (stored?.length !== ids.length) return false;
     const byId = new Map(stored.map(r => [r.msgId, r]));
-    let remaining = MAX_BYTES * 3; // stored cores carry both raw parts and their flattened text
     return batches.every(b => b.rows.every(m => {
         const row = byId.get(m.id);
         if (!row || row.role !== m.role || row.kind !== m.contentType) return false;
-        remaining -= row.content.length;
-        return remaining >= 0 && sameRow(m, JSON.parse(row.content));
+        budget.stored -= row.content.length;
+        return budget.stored >= 0 && sameRow(m, JSON.parse(row.content));
     }));
 }
 
@@ -179,11 +184,15 @@ function originalBatch(
     // model call run qualifies. The same physical part and pairing checks
     // still apply, and no role is rewritten on the input.
     let allowModelResults = native && cloudCode;
-    let pos = start;
+    const space = native && cloudCode && source[start].contentType === "text";
+    let pos = space ? start + 1 : start;
     for (let i = wire; i < contents.length; i++) {
         const { role, parts } = contents[i];
-        if (!Array.isArray(parts) || !parts.length) return reject(counts, "sourceShape");
-        const calling = !!parts[0].functionCall;
+        const offset = space && i === wire ? 1 : 0;
+        if (!Array.isArray(parts) || parts.length <= offset) return reject(counts, "sourceShape");
+        const calling = !!parts[offset].functionCall;
+        if (space && (i > wire + 1 || calling !== (i === wire) || role !== "model"
+            || Object.keys(contents[i]).length !== 2)) return reject(counts, "sourceShape");
         const implicit = role === undefined || role === "";
         if (calling) {
             if (results.size || (!native && i !== wire)) return reject(counts, "sourceOrder");
@@ -194,10 +203,14 @@ function originalBatch(
             if (!(role === "user" || role === "function" || role === "tool" || role === undefined
                 || (native && role === "") || (allowModelResults && role === "model"))) return reject(counts, "sourceRole");
         }
-        for (const part of parts) {
+        for (let j = offset; j < parts.length; j++) {
+            const part = parts[j];
             const row = source[pos++];
             const fn = calling ? part.functionCall : part.functionResponse;
             if (!fn) return reject(counts, "sourceShape");
+            if (space && Object.keys(fn).some(k => k !== "id" && k !== "name" && k !== (calling ? "args" : "response"))) {
+                return reject(counts, "sourceShape");
+            }
             if (typeof fn.id !== "string" || !fn.id.trim() || typeof fn.name !== "string" || !fn.name.trim()) return reject(counts, "sourceIdentity");
             if (row?.wireIndex !== i) return reject(counts, "sourceWire");
             if (row.toolCallId !== fn.id || row.toolName !== fn.name) return reject(counts, "sourceIdentity");
@@ -206,6 +219,7 @@ function originalBatch(
                 if (calls.size >= MAX_CALLS) return reject(counts, "callBudget");
                 if (calls.has(fn.id) || row.role !== "assistant" || row.contentType !== "tool-call") return reject(counts, "sourceIdentity");
                 if (row.googleThoughtSignature !== part.thoughtSignature
+                    || (space && calls.size > 0 && "thoughtSignature" in part)
                     || (part.thoughtSignature !== undefined && !genuineSignature(part.thoughtSignature))) return reject(counts, "sourceSignature");
                 if (Object.keys(part).some(k => k !== "functionCall" && k !== "thoughtSignature")) return reject(counts, "sourceShape");
                 calls.set(fn.id, fn.name);
@@ -221,6 +235,40 @@ function originalBatch(
         if (calls.size >= 2 && results.size === calls.size) return source.slice(start, pos);
     }
     return reject(counts, "sourceOrder");
+}
+
+function cloudSpaceBatch(
+    contents: GoogleContent[], source: BiliMessage[], start: number, owners: Coverage, counts: Counts,
+): Batch | undefined {
+    const wire = source[start].wireIndex;
+    const before = source[start - 1], space = source[start];
+    if (wire === undefined || !Number.isSafeInteger(wire) || wire < 1 || before?.role !== "user" || before.wireIndex !== wire - 1
+        || contents[wire - 1]?.role !== "user" || !contents[wire - 1].parts.length
+        || before.rawGoogleParts?.at(-1) !== contents[wire - 1].parts.at(-1)) {
+        return reject(counts, "sourceAdjacent");
+    }
+    const part = contents[wire]?.parts[0];
+    if (part?.text !== " " || Object.keys(part).length !== 1 || space.role !== "assistant"
+        || space.contentType !== "text" || space.text !== " " || source[start + 1].wireIndex !== wire
+        || space.rawGoogleParts?.length !== 1 || space.rawGoogleParts[0] !== part
+        || space.toolCallId !== undefined || space.toolName !== undefined || space.googleThoughtSignature !== undefined) {
+        return reject(counts, "sourceReference");
+    }
+    const rows = originalBatch(contents, source, start, true, true, counts);
+    if (!rows) return;
+    const next = contents[wire + 2], after = source[start + rows.length];
+    if (next || after) {
+        if (!next?.parts.length || !after || after.wireIndex !== wire + 2 || after.rawGoogleParts?.[0] !== next.parts[0]
+            || !(next.role === "user" && after.role === "user"
+                || next.role === "model" && after.role === "assistant" && after.contentType === "tool-call")) {
+            return reject(counts, "sourceAdjacent");
+        }
+    }
+    const claims = rows.map(owners);
+    if (!claims[0] || !claims[1] || claims[0] === claims[1] || claims.slice(2).some(id => id !== undefined)) {
+        return reject(counts, "coverageVeto");
+    }
+    return { rows, claims, missing: new Set([rows[1].toolCallId!]) };
 }
 
 function genuineSignature(value: unknown): boolean {
@@ -414,10 +462,20 @@ export function planGoogleSignedReplay(
         const owners = coverage(state);
         if (!owners) return reject(counts, "coverageBudget");
         const batches: Batch[] = [];
-        let budget = MAX_BYTES;
+        const spaces: number[] = [];
+        const budget = { raw: MAX_BYTES, stored: MAX_BYTES * 3 }; // stored cores also carry flattened text
+        const fits = (rows: BiliMessage[]) => rows.every(m => {
+            if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget.raw) return false;
+            budget.raw -= Buffer.byteLength(JSON.stringify(m.rawGoogleParts));
+            return budget.raw >= 0;
+        });
         for (let i = 0; i < source.length; i++) {
             const first = source[i];
             if (!signedLead(first)) continue;
+            if (mode === "native" && cloudCode && source[i - 1]?.role === "assistant" && source[i - 1].text === " ") {
+                spaces.push(i - 1);
+                continue;
+            }
             // Exclude ordinary single-call turns from parallel-group rejection counts.
             const rows = originalBatch(contents, source, i, mode === "native", cloudCode,
                 source[i + 1]?.contentType === "tool-call" ? counts : {});
@@ -450,21 +508,38 @@ export function planGoogleSignedReplay(
                 continue;
             }
             if (batches.length >= MAX_BATCHES) return reject(counts, "batchBudget");
-            for (const m of rows) {
-                if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget) return reject(counts, "byteBudget");
-                budget -= Buffer.byteLength(JSON.stringify(m.rawGoogleParts));
-                if (budget < 0) return reject(counts, "byteBudget");
-            }
+            if (!fits(rows)) return reject(counts, "byteBudget");
             if (locate(source, rows, counts) !== i) return;
             batches.push({ rows, claims, missing });
         }
-        if (!batches.length) return;
-        if (snapshot) {
+        const rendered = base !== source ? base : undefined;
+        if (snapshot && batches.length) {
             readingSnapshot = true;
-            if (!verifySnapshot(snapshot, sessionId, batches, base !== source ? base : undefined)) return reject(counts, "snapshotRejected");
+            if (!verifySnapshot(snapshot, sessionId, batches, budget, rendered)) return reject(counts, "snapshotRejected");
             if (!batches.every(batch => splitMatches(owners, batch))) return reject(counts, "snapshotCoverage");
             readingSnapshot = false;
         }
+        // A formerly rejected prefix must not consume an ordinary batch's
+        // budget or invalidate its snapshot proof, even if it appears first.
+        let attempts = batches.length;
+        for (const i of spaces) {
+            try {
+                const batch = cloudSpaceBatch(contents, source, i, owners, counts);
+                if (!batch) continue;
+                if (++attempts > MAX_BATCHES) { reject(counts, "batchBudget"); break; }
+                if (!fits(batch.rows)) { reject(counts, "byteBudget"); break; }
+                if (locate(source, batch.rows, counts) !== i) continue;
+                if (snapshot && !verifySnapshot(snapshot, sessionId, [batch], budget, rendered)) {
+                    reject(counts, "snapshotRejected");
+                    continue;
+                }
+                if (!splitMatches(owners, batch)) { reject(counts, "snapshotCoverage"); continue; }
+                batches.push(batch);
+            } catch {
+                reject(counts, snapshot ? "snapshotError" : "planError");
+            }
+        }
+        if (!batches.length) return;
         return {
             base, planned: batches.length,
             expectedPairs: batches.reduce((sum, b) => sum + b.missing.size, 0),
@@ -491,12 +566,21 @@ export function planGoogleSignedReplay(
                             reject(attempt, "viewSummary");
                             continue;
                         }
-                        const survivors = rows.filter(m => !missing.has(m.toolCallId!));
-                        const start = locate(out, rows, attempt, survivors, current);
+                        const tools = toolRows(rows);
+                        const survivors = tools.filter(m => !missing.has(m.toolCallId!));
+                        let start: number;
+                        try {
+                            start = locate(out, rows, attempt, survivors, current);
+                        } catch (error) {
+                            // An unreadable optional projection must not undo earlier repairs.
+                            if (rows[0].contentType !== "text") throw error;
+                            reject(attempt, "viewError");
+                            continue;
+                        }
                         if (start < 0) continue;
                         if (out === view) out = view.slice();
-                        for (let i = 0; i < rows.length; i++) {
-                            if (missing.has(rows[i].toolCallId!)) out.splice(start + i, 0, rows[i]);
+                        for (let i = 0; i < tools.length; i++) {
+                            if (missing.has(tools[i].toolCallId!)) out.splice(start + i, 0, tools[i]);
                         }
                     }
                     return out;
