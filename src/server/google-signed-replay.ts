@@ -15,7 +15,7 @@ type Batch = {
     rows: BiliMessage[];
     claims: ReturnType<Coverage>[];
     missing: Set<string>;
-    reactivated?: (state: CompressionState) => boolean;
+    reactivated?: (state: CompressionState, owners: Coverage) => boolean;
 };
 
 // The folded space participates in source, coverage and snapshot checks.
@@ -179,7 +179,7 @@ function verifySnapshot(store: Snapshot, sessionId: string, batches: Batch[], bu
 // intact: a response can answer an earlier call at any index on the user side.
 function originalBatch(
     contents: GoogleContent[], source: BiliMessage[], start: number, native: boolean, cloudCode: boolean, counts: Counts,
-    reactivation = false,
+    shape: "ordinary" | "reactivation" | "single" = "ordinary",
 ): BiliMessage[] | undefined {
     const wire = source[start].wireIndex;
     if (wire === undefined) return reject(counts, "sourceWire");
@@ -191,6 +191,7 @@ function originalBatch(
     // still apply, and no role is rewritten on the input.
     let allowModelResults = native && cloudCode;
     const space = native && cloudCode && source[start].contentType === "text";
+    const reactivation = shape !== "ordinary";
     const strict = space || reactivation;
     let pos = space ? start + 1 : start;
     for (let i = wire; i < contents.length; i++) {
@@ -239,13 +240,13 @@ function originalBatch(
                 results.add(fn.id);
             }
         }
-        if (calls.size >= 2 && results.size === calls.size) return source.slice(start, pos);
+        if ((shape === "single" ? calls.size === 1 : calls.size >= 2) && results.size === calls.size) return source.slice(start, pos);
     }
     return reject(counts, "sourceOrder");
 }
 
 function cloudOptionalBatch(
-    contents: GoogleContent[], source: BiliMessage[], start: number, owners: Coverage, counts: Counts,
+    contents: GoogleContent[], source: BiliMessage[], start: number, owners: Coverage, counts: Counts, oneSided: boolean,
 ): Batch | undefined {
     const wire = source[start].wireIndex;
     const before = source[start - 1], first = source[start];
@@ -264,7 +265,7 @@ function cloudOptionalBatch(
             return reject(counts, "sourceReference");
         }
     }
-    const rows = originalBatch(contents, source, start, true, true, counts, !space);
+    const rows = originalBatch(contents, source, start, true, true, counts, space ? "ordinary" : "reactivation");
     if (!rows) return;
     const next = contents[wire + 2], after = source[start + rows.length];
     if (next || after) {
@@ -281,6 +282,10 @@ function cloudOptionalBatch(
         }
         return { rows, claims, missing: new Set([rows[1].toolCallId!]) };
     }
+    if (oneSided) {
+        if (claims.some(id => id !== undefined)) return reject(counts, "coverageVeto");
+        return { rows, claims, missing: new Set([first.toolCallId!]) };
+    }
     const n = rows.length / 2;
     const calls = claims.find(Boolean);
     if (!calls || claims[0] !== undefined || claims.slice(n).some(id => id !== undefined)
@@ -290,14 +295,37 @@ function cloudOptionalBatch(
     return { rows, claims, missing };
 }
 
-// syncBlocks can reactivate an old block during processTurn. Admit only
-// the original two unmerged owners: active call-side hits and a dormant
-// block whose sole hit in this request is the lead response.
-function reactivationOwners(state: CompressionState, source: BiliMessage[], { rows, claims }: Batch, active: boolean) {
-    const result = rows[rows.length / 2].id;
-    const calls = claims.find(Boolean);
+// Candidate filter only. Don't spend a batch attempt on each untouched
+// parallel group, or rescan the historical blocks once per group.
+function dormantIds(state: CompressionState, counts: Counts) {
+    const ids = new Set<string>();
+    let remaining = MAX_MESSAGES - state.blocks.length;
+    try {
+        for (const b of state.blocks) {
+            if (b.active) continue;
+            remaining -= b.effectiveMessageIds.length;
+            if (remaining < 0) return reject(counts, "coverageBudget");
+            for (const id of b.effectiveMessageIds) ids.add(id);
+        }
+        return ids;
+    } catch {
+        return reject(counts, "coverageVeto");
+    }
+}
+
+type OneSided = { lead: number; next: number };
+
+// syncBlocks can reactivate an old block during processTurn. Either an
+// active call owner is joined by a dormant lead response owner, or the
+// entire group starts uncovered and only one side of the lead is claimed.
+function reactivationOwners(
+    state: CompressionState, source: BiliMessage[], { rows, claims }: Batch, active: boolean, oneSided?: OneSided,
+) {
+    if (source.length > MAX_MESSAGES) return;
+    const lead = rows[oneSided?.lead ?? rows.length / 2].id;
+    const calls = oneSided ? undefined : claims.find(Boolean);
     const ids = new Set(rows.map(m => baseIdOf(m.id)));
-    let callBlock: CompressionBlock | undefined, resultBlock: CompressionBlock | undefined;
+    let callBlock: CompressionBlock | undefined, owner: CompressionBlock | undefined;
     let remaining = MAX_MESSAGES - state.blocks.length;
     const consumed = new Set<string>();
     const seen = new Set<string>();
@@ -306,25 +334,44 @@ function reactivationOwners(state: CompressionState, source: BiliMessage[], { ro
         if (remaining < 0 || seen.has(b.blockId)) return;
         seen.add(b.blockId);
         for (const id of b.directBlockIds) consumed.add(id);
-        if (b.blockId === calls) {
+        if (calls && b.blockId === calls) {
             if (!b.active) return;
             callBlock = b;
-        } else if (b.effectiveMessageIds.includes(result)) {
-            if (resultBlock || b.active !== active || !b.directMessageIds.includes(result)) return;
-            resultBlock = b;
-        } else if (b.effectiveMessageIds.some(id => ids.has(baseIdOf(id)))) return;
+        } else if (b.effectiveMessageIds.includes(lead)) {
+            if (owner || b.active !== active || !b.directMessageIds.includes(lead)) return;
+            owner = b;
+        } else if (b.effectiveMessageIds.some(id => ids.has(baseIdOf(id)))
+            || oneSided && b.directMessageIds.some(id => ids.has(baseIdOf(id)))) return;
     }
-    if (!callBlock || !resultBlock) return;
-    for (const b of [callBlock, resultBlock]) {
+    if (!owner || (!oneSided && !callBlock)) return;
+    const blocks = callBlock ? [callBlock, owner] : [owner];
+    for (const b of blocks) {
         if (!b.blockId || !b.runId || b.retired || b.expanded || consumed.has(b.blockId) || b.directBlockIds.length
             || !(b.startSeq === undefined && b.endSeq === undefined
                 || b.startSeq === b.endSeq && (b.startSeq === 0 || b.startSeq === -1))) return;
         const direct = new Set(b.directMessageIds);
         if (b.effectiveMessageIds.some(id => ids.has(baseIdOf(id)) && (baseIdOf(id) !== id || !direct.has(id)))) return;
+        if (oneSided && (b.restoredInline || direct.size !== b.directMessageIds.length
+            || direct.size !== b.effectiveMessageIds.length || b.effectiveMessageIds.some(id => !direct.has(id)))) return;
     }
-    const covered = new Set(resultBlock.effectiveMessageIds.map(baseIdOf));
-    if (source.some(m => m.id !== result && covered.has(baseIdOf(m.id)))) return;
-    return { resultOwner: resultBlock.blockId, key: JSON.stringify([callBlock, resultBlock].map(b =>
+    const covered = new Set(owner.effectiveMessageIds.map(baseIdOf));
+    if (oneSided && covered.size !== owner.effectiveMessageIds.length) return;
+    // A repeated result can also occur in the immediately following single
+    // exchange. Require separate proof of that exchange below. It never
+    // joins the target rows, even when prune removes it entirely.
+    let single = false;
+    for (const [i, m] of source.entries()) {
+        if (m.id === lead || !covered.has(baseIdOf(m.id))) continue;
+        if (!oneSided || oneSided.lead === 0 || i !== oneSided.next + 1
+            || !owner.effectiveMessageIds.includes(m.id)) return;
+        single = true;
+    }
+    if (single && oneSided) {
+        const adjacent = new Set(source.slice(oneSided.next, oneSided.next + 2).map(m => baseIdOf(m.id)));
+        if (state.blocks.some(b => b !== owner && (b.effectiveMessageIds.some(id => adjacent.has(baseIdOf(id)))
+            || b.directMessageIds.some(id => adjacent.has(baseIdOf(id)))))) return;
+    }
+    return { owner: owner.blockId, single, key: JSON.stringify(blocks.map(b =>
         [b.blockId, b.runId, b.createdAt, b.tier, b.compressCallId, b.startSeq, b.endSeq, b.directMessageIds, b.effectiveMessageIds])) };
 }
 
@@ -521,6 +568,9 @@ export function planGoogleSignedReplay(
         const batches: Batch[] = [];
         const spaces: number[] = [];
         const reactivations: number[] = [];
+        const oneSidedHits = new Map<number, OneSided>();
+        const allowCallHit = mode === "native" && cloudCode;
+        const dormant = allowCallHit ? dormantIds(state, counts) : undefined;
         const budget = { raw: MAX_BYTES, stored: MAX_BYTES * 3 }; // stored cores also carry flattened text
         const fits = (rows: BiliMessage[]) => rows.every(m => {
             if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget.raw) return false;
@@ -542,12 +592,18 @@ export function planGoogleSignedReplay(
             const claims = rows.map(owners);
             // A collision can orphan the opposite side. Only unwrapped native
             // CloudCode admits a call-side hit without a covered response.
-            const allowCallHit = mode === "native" && cloudCode;
             const missing = new Set(rows.filter((_, j) => claims[j] && (j >= n || allowCallHit)).map(m => m.toolCallId!));
             if (!missing.has(first.toolCallId!) || claims.includes(null)) {
                 if (allowCallHit && missing.size && !claims.includes(null) && claims.slice(n).every(id => id === undefined)) {
                     reactivations.push(i);
                     continue;
+                }
+                if (dormant && claims.every(id => id === undefined)) {
+                    const call = dormant.has(first.id);
+                    if (call !== dormant.has(rows[n].id)) {
+                        oneSidedHits.set(i, { lead: call ? 0 : n, next: i + rows.length });
+                        continue;
+                    }
                 }
                 reject(counts, claims.includes(null) ? "coverageVeto" : "leadUncovered");
                 continue;
@@ -584,28 +640,45 @@ export function planGoogleSignedReplay(
         // Optional repairs share the remaining budget. A failed proof must
         // never displace an ordinary batch, even if it appears first.
         let attempts = batches.length;
-        for (const i of [...spaces, ...reactivations]) {
+        for (const i of [...spaces, ...reactivations, ...oneSidedHits.keys()]) {
             try {
                 const pending = source[i].contentType === "tool-call";
-                const batch = cloudOptionalBatch(contents, source, i, owners, counts);
+                const oneSided = oneSidedHits.get(i);
+                const batch = cloudOptionalBatch(contents, source, i, owners, counts, !!oneSided);
                 if (!batch) continue;
                 if (++attempts > MAX_BATCHES) { reject(counts, "batchBudget"); break; }
                 if (!fits(batch.rows)) { reject(counts, "byteBudget"); break; }
-                if (locate(source, batch.rows, counts) !== i) continue;
-                const prior = pending ? reactivationOwners(state, source, batch, false) : undefined;
+                const prior = pending ? reactivationOwners(state, source, batch, false, oneSided) : undefined;
                 if (pending && !prior) { reject(counts, "coverageVeto"); continue; }
-                if (snapshot && !verifySnapshot(snapshot, sessionId, [batch], budget, rendered)) {
+                let proof = batch;
+                if (oneSided && prior?.single) {
+                    const pair = originalBatch(contents, source, oneSided.next, true, true, counts, "single");
+                    if (!pair) continue;
+                    if (!fits(pair)) { reject(counts, "byteBudget"); break; }
+                    proof = { ...batch, rows: batch.rows.concat(pair), claims: [...batch.claims, undefined, undefined] };
+                }
+                if (locate(source, proof.rows, counts) !== i) continue;
+                if (snapshot && !verifySnapshot(snapshot, sessionId, [proof], budget, rendered)) {
                     reject(counts, "snapshotRejected");
                     continue;
                 }
-                if (!splitMatches(owners, batch)) { reject(counts, "snapshotCoverage"); continue; }
+                if (!splitMatches(owners, proof)) { reject(counts, "snapshotCoverage"); continue; }
                 // Only after checking pre-turn coverage, including snapshot
                 // stamps, require the additional exact owner on every encode.
                 if (prior) {
-                    batch.claims[batch.rows.length / 2] = prior.resultOwner;
-                    const bytes = JSON.stringify(batch.rows);
-                    batch.reactivated = current => JSON.stringify(batch.rows) === bytes
-                        && reactivationOwners(current, source, batch, true)?.key === prior.key;
+                    const hit = oneSided?.lead ?? batch.rows.length / 2;
+                    batch.claims[hit] = prior.owner;
+                    if (proof !== batch) {
+                        batch.rows = proof.rows.slice(0, batch.rows.length);
+                        proof.claims[hit] = prior.owner;
+                        proof.claims[proof.rows.length - 1] = prior.owner;
+                    }
+                    const bytes = JSON.stringify(proof.rows);
+                    batch.reactivated = (current, active) => {
+                        if (JSON.stringify(proof.rows) !== bytes || proof !== batch && !splitMatches(active, proof)) return false;
+                        const now = reactivationOwners(current, source, batch, true, oneSided);
+                        return now?.key === prior.key && now.single === prior.single;
+                    };
                 }
                 batches.push(batch);
             } catch {
@@ -648,7 +721,7 @@ export function planGoogleSignedReplay(
                         const survivors = tools.filter(m => !missing.has(m.toolCallId!));
                         let start: number;
                         try {
-                            if (batch.reactivated && ((!initial && !confirmed.has(batch)) || !batch.reactivated(current))) {
+                            if (batch.reactivated && ((!initial && !confirmed.has(batch)) || !batch.reactivated(current, active))) {
                                 reject(attempt, "viewCoverage");
                                 continue;
                             }
