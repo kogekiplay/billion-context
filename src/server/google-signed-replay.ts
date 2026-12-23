@@ -11,7 +11,12 @@ const MAX_CALLS = 16;
 const MAX_BYTES = 256 * 1024;
 
 type Snapshot = Pick<SessionStore, "unifiedMessageIdRows" | "unifiedTailSeqs" | "unifiedMessageContentByIds">;
-type Batch = { rows: BiliMessage[]; claims: ReturnType<Coverage>[]; missing: Set<string> };
+type Batch = {
+    rows: BiliMessage[];
+    claims: ReturnType<Coverage>[];
+    missing: Set<string>;
+    reactivated?: (state: CompressionState) => boolean;
+};
 
 // The folded space participates in source, coverage and snapshot checks.
 // Only the tools can survive or be restored.
@@ -174,6 +179,7 @@ function verifySnapshot(store: Snapshot, sessionId: string, batches: Batch[], bu
 // intact: a response can answer an earlier call at any index on the user side.
 function originalBatch(
     contents: GoogleContent[], source: BiliMessage[], start: number, native: boolean, cloudCode: boolean, counts: Counts,
+    reactivation = false,
 ): BiliMessage[] | undefined {
     const wire = source[start].wireIndex;
     if (wire === undefined) return reject(counts, "sourceWire");
@@ -185,13 +191,14 @@ function originalBatch(
     // still apply, and no role is rewritten on the input.
     let allowModelResults = native && cloudCode;
     const space = native && cloudCode && source[start].contentType === "text";
+    const strict = space || reactivation;
     let pos = space ? start + 1 : start;
     for (let i = wire; i < contents.length; i++) {
         const { role, parts } = contents[i];
         const offset = space && i === wire ? 1 : 0;
         if (!Array.isArray(parts) || parts.length <= offset) return reject(counts, "sourceShape");
         const calling = !!parts[offset].functionCall;
-        if (space && (i > wire + 1 || calling !== (i === wire) || role !== "model"
+        if (strict && (i > wire + 1 || calling !== (i === wire) || role !== "model"
             || Object.keys(contents[i]).length !== 2)) return reject(counts, "sourceShape");
         const implicit = role === undefined || role === "";
         if (calling) {
@@ -208,7 +215,7 @@ function originalBatch(
             const row = source[pos++];
             const fn = calling ? part.functionCall : part.functionResponse;
             if (!fn) return reject(counts, "sourceShape");
-            if (space && Object.keys(fn).some(k => k !== "id" && k !== "name" && k !== (calling ? "args" : "response"))) {
+            if (strict && Object.keys(fn).some(k => k !== "id" && k !== "name" && k !== (calling ? "args" : "response"))) {
                 return reject(counts, "sourceShape");
             }
             if (typeof fn.id !== "string" || !fn.id.trim() || typeof fn.name !== "string" || !fn.name.trim()) return reject(counts, "sourceIdentity");
@@ -219,14 +226,14 @@ function originalBatch(
                 if (calls.size >= MAX_CALLS) return reject(counts, "callBudget");
                 if (calls.has(fn.id) || row.role !== "assistant" || row.contentType !== "tool-call") return reject(counts, "sourceIdentity");
                 if (row.googleThoughtSignature !== part.thoughtSignature
-                    || (space && calls.size > 0 && "thoughtSignature" in part)
+                    || (strict && calls.size > 0 && "thoughtSignature" in part)
                     || (part.thoughtSignature !== undefined && !genuineSignature(part.thoughtSignature))) return reject(counts, "sourceSignature");
                 if (Object.keys(part).some(k => k !== "functionCall" && k !== "thoughtSignature")) return reject(counts, "sourceShape");
                 calls.set(fn.id, fn.name);
             } else {
                 const fr = part.functionResponse!;
                 if (calls.get(fn.id) !== fn.name || results.has(fn.id) || row.role !== "tool" || row.contentType !== "tool-result") return reject(counts, "sourceIdentity");
-                if (!native && source[start + results.size].toolCallId !== fn.id) return reject(counts, "sourceOrder");
+                if ((!native || reactivation) && source[start + results.size].toolCallId !== fn.id) return reject(counts, "sourceOrder");
                 if (fr.response == null || (fr.parts !== undefined && (!Array.isArray(fr.parts) || fr.parts.length))
                     || Object.keys(part).length !== 1) return reject(counts, "sourceShape");
                 results.add(fn.id);
@@ -237,24 +244,27 @@ function originalBatch(
     return reject(counts, "sourceOrder");
 }
 
-function cloudSpaceBatch(
+function cloudOptionalBatch(
     contents: GoogleContent[], source: BiliMessage[], start: number, owners: Coverage, counts: Counts,
 ): Batch | undefined {
     const wire = source[start].wireIndex;
-    const before = source[start - 1], space = source[start];
+    const before = source[start - 1], first = source[start];
     if (wire === undefined || !Number.isSafeInteger(wire) || wire < 1 || before?.role !== "user" || before.wireIndex !== wire - 1
         || contents[wire - 1]?.role !== "user" || !contents[wire - 1].parts.length
         || before.rawGoogleParts?.at(-1) !== contents[wire - 1].parts.at(-1)) {
         return reject(counts, "sourceAdjacent");
     }
-    const part = contents[wire]?.parts[0];
-    if (part?.text !== " " || Object.keys(part).length !== 1 || space.role !== "assistant"
-        || space.contentType !== "text" || space.text !== " " || source[start + 1].wireIndex !== wire
-        || space.rawGoogleParts?.length !== 1 || space.rawGoogleParts[0] !== part
-        || space.toolCallId !== undefined || space.toolName !== undefined || space.googleThoughtSignature !== undefined) {
-        return reject(counts, "sourceReference");
+    const space = first.contentType === "text";
+    if (space) {
+        const part = contents[wire]?.parts[0];
+        if (part?.text !== " " || Object.keys(part).length !== 1 || first.role !== "assistant"
+            || first.text !== " " || source[start + 1].wireIndex !== wire
+            || first.rawGoogleParts?.length !== 1 || first.rawGoogleParts[0] !== part
+            || first.toolCallId !== undefined || first.toolName !== undefined || first.googleThoughtSignature !== undefined) {
+            return reject(counts, "sourceReference");
+        }
     }
-    const rows = originalBatch(contents, source, start, true, true, counts);
+    const rows = originalBatch(contents, source, start, true, true, counts, !space);
     if (!rows) return;
     const next = contents[wire + 2], after = source[start + rows.length];
     if (next || after) {
@@ -265,10 +275,57 @@ function cloudSpaceBatch(
         }
     }
     const claims = rows.map(owners);
-    if (!claims[0] || !claims[1] || claims[0] === claims[1] || claims.slice(2).some(id => id !== undefined)) {
-        return reject(counts, "coverageVeto");
+    if (space) {
+        if (!claims[0] || !claims[1] || claims[0] === claims[1] || claims.slice(2).some(id => id !== undefined)) {
+            return reject(counts, "coverageVeto");
+        }
+        return { rows, claims, missing: new Set([rows[1].toolCallId!]) };
     }
-    return { rows, claims, missing: new Set([rows[1].toolCallId!]) };
+    const n = rows.length / 2;
+    const calls = claims.find(Boolean);
+    if (!calls || claims[0] !== undefined || claims.slice(n).some(id => id !== undefined)
+        || claims.some(id => id !== undefined && id !== calls)) return reject(counts, "coverageVeto");
+    const missing = new Set(rows.filter((_, i) => i === 0 || claims[i]).map(m => m.toolCallId!));
+    if (missing.size >= n) return reject(counts, "fullyCovered");
+    return { rows, claims, missing };
+}
+
+// syncBlocks can reactivate an old block during processTurn. Admit only
+// the original two unmerged owners: active call-side hits and a dormant
+// block whose sole hit in this request is the lead response.
+function reactivationOwners(state: CompressionState, source: BiliMessage[], { rows, claims }: Batch, active: boolean) {
+    const result = rows[rows.length / 2].id;
+    const calls = claims.find(Boolean);
+    const ids = new Set(rows.map(m => baseIdOf(m.id)));
+    let callBlock: CompressionBlock | undefined, resultBlock: CompressionBlock | undefined;
+    let remaining = MAX_MESSAGES - state.blocks.length;
+    const consumed = new Set<string>();
+    const seen = new Set<string>();
+    for (const b of state.blocks) {
+        remaining -= b.effectiveMessageIds.length + b.directMessageIds.length + b.directBlockIds.length;
+        if (remaining < 0 || seen.has(b.blockId)) return;
+        seen.add(b.blockId);
+        for (const id of b.directBlockIds) consumed.add(id);
+        if (b.blockId === calls) {
+            if (!b.active) return;
+            callBlock = b;
+        } else if (b.effectiveMessageIds.includes(result)) {
+            if (resultBlock || b.active !== active || !b.directMessageIds.includes(result)) return;
+            resultBlock = b;
+        } else if (b.effectiveMessageIds.some(id => ids.has(baseIdOf(id)))) return;
+    }
+    if (!callBlock || !resultBlock) return;
+    for (const b of [callBlock, resultBlock]) {
+        if (!b.blockId || !b.runId || b.retired || b.expanded || consumed.has(b.blockId) || b.directBlockIds.length
+            || !(b.startSeq === undefined && b.endSeq === undefined
+                || b.startSeq === b.endSeq && (b.startSeq === 0 || b.startSeq === -1))) return;
+        const direct = new Set(b.directMessageIds);
+        if (b.effectiveMessageIds.some(id => ids.has(baseIdOf(id)) && (baseIdOf(id) !== id || !direct.has(id)))) return;
+    }
+    const covered = new Set(resultBlock.effectiveMessageIds.map(baseIdOf));
+    if (source.some(m => m.id !== result && covered.has(baseIdOf(m.id)))) return;
+    return { resultOwner: resultBlock.blockId, key: JSON.stringify([callBlock, resultBlock].map(b =>
+        [b.blockId, b.runId, b.createdAt, b.tier, b.compressCallId, b.startSeq, b.endSeq, b.directMessageIds, b.effectiveMessageIds])) };
 }
 
 function genuineSignature(value: unknown): boolean {
@@ -463,6 +520,7 @@ export function planGoogleSignedReplay(
         if (!owners) return reject(counts, "coverageBudget");
         const batches: Batch[] = [];
         const spaces: number[] = [];
+        const reactivations: number[] = [];
         const budget = { raw: MAX_BYTES, stored: MAX_BYTES * 3 }; // stored cores also carry flattened text
         const fits = (rows: BiliMessage[]) => rows.every(m => {
             if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget.raw) return false;
@@ -487,6 +545,10 @@ export function planGoogleSignedReplay(
             const allowCallHit = mode === "native" && cloudCode;
             const missing = new Set(rows.filter((_, j) => claims[j] && (j >= n || allowCallHit)).map(m => m.toolCallId!));
             if (!missing.has(first.toolCallId!) || claims.includes(null)) {
+                if (allowCallHit && missing.size && !claims.includes(null) && claims.slice(n).every(id => id === undefined)) {
+                    reactivations.push(i);
+                    continue;
+                }
                 reject(counts, claims.includes(null) ? "coverageVeto" : "leadUncovered");
                 continue;
             }
@@ -519,31 +581,47 @@ export function planGoogleSignedReplay(
             if (!batches.every(batch => splitMatches(owners, batch))) return reject(counts, "snapshotCoverage");
             readingSnapshot = false;
         }
-        // A formerly rejected prefix must not consume an ordinary batch's
-        // budget or invalidate its snapshot proof, even if it appears first.
+        // Optional repairs share the remaining budget. A failed proof must
+        // never displace an ordinary batch, even if it appears first.
         let attempts = batches.length;
-        for (const i of spaces) {
+        for (const i of [...spaces, ...reactivations]) {
             try {
-                const batch = cloudSpaceBatch(contents, source, i, owners, counts);
+                const pending = source[i].contentType === "tool-call";
+                const batch = cloudOptionalBatch(contents, source, i, owners, counts);
                 if (!batch) continue;
                 if (++attempts > MAX_BATCHES) { reject(counts, "batchBudget"); break; }
                 if (!fits(batch.rows)) { reject(counts, "byteBudget"); break; }
                 if (locate(source, batch.rows, counts) !== i) continue;
+                const prior = pending ? reactivationOwners(state, source, batch, false) : undefined;
+                if (pending && !prior) { reject(counts, "coverageVeto"); continue; }
                 if (snapshot && !verifySnapshot(snapshot, sessionId, [batch], budget, rendered)) {
                     reject(counts, "snapshotRejected");
                     continue;
                 }
                 if (!splitMatches(owners, batch)) { reject(counts, "snapshotCoverage"); continue; }
+                // Only after checking pre-turn coverage, including snapshot
+                // stamps, require the additional exact owner on every encode.
+                if (prior) {
+                    batch.claims[batch.rows.length / 2] = prior.resultOwner;
+                    const bytes = JSON.stringify(batch.rows);
+                    batch.reactivated = current => JSON.stringify(batch.rows) === bytes
+                        && reactivationOwners(current, source, batch, true)?.key === prior.key;
+                }
                 batches.push(batch);
             } catch {
                 reject(counts, snapshot ? "snapshotError" : "planError");
             }
         }
         if (!batches.length) return;
+        // A later loop fold cannot authorize a repair absent on the first encode.
+        const confirmed = new Set<Batch>();
+        let firstEncode = true;
         return {
             base, planned: batches.length,
             expectedPairs: batches.reduce((sum, b) => sum + b.missing.size, 0),
             apply(view, current, attempt = {}) {
+                const initial = firstEncode;
+                firstEncode = false;
                 try {
                     if (view.length > MAX_MESSAGES) {
                         reject(attempt, "viewBudget");
@@ -570,14 +648,19 @@ export function planGoogleSignedReplay(
                         const survivors = tools.filter(m => !missing.has(m.toolCallId!));
                         let start: number;
                         try {
+                            if (batch.reactivated && ((!initial && !confirmed.has(batch)) || !batch.reactivated(current))) {
+                                reject(attempt, "viewCoverage");
+                                continue;
+                            }
                             start = locate(out, rows, attempt, survivors, current);
                         } catch (error) {
                             // An unreadable optional projection must not undo earlier repairs.
-                            if (rows[0].contentType !== "text") throw error;
+                            if (rows[0].contentType !== "text" && !batch.reactivated) throw error;
                             reject(attempt, "viewError");
                             continue;
                         }
                         if (start < 0) continue;
+                        if (batch.reactivated) confirmed.add(batch);
                         if (out === view) out = view.slice();
                         for (let i = 0; i < tools.length; i++) {
                             if (missing.has(tools[i].toolCallId!)) out.splice(start + i, 0, tools[i]);
