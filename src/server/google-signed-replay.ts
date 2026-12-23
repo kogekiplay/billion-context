@@ -8,6 +8,10 @@ export { GoogleSignedBatchError };
 const MAX_MESSAGES = 65_536;
 const MAX_BATCHES = 8;
 const MAX_CALLS = 16;
+// Ordinary native CloudCode batches may be small. Bound full projection
+// scans separately while retaining the original aggregate call ceiling.
+const MAX_CLOUD_BATCHES = 32;
+const MAX_ORDINARY_CALLS = MAX_BATCHES * MAX_CALLS;
 const MAX_BYTES = 256 * 1024;
 
 type Snapshot = Pick<SessionStore, "unifiedMessageIdRows" | "unifiedTailSeqs" | "unifiedMessageContentByIds">;
@@ -569,8 +573,11 @@ export function planGoogleSignedReplay(
         const spaces: number[] = [];
         const reactivations: number[] = [];
         const oneSidedHits = new Map<number, OneSided>();
-        const allowCallHit = mode === "native" && cloudCode;
-        const dormant = allowCallHit ? dormantIds(state, counts) : undefined;
+        const nativeCloudCode = mode === "native" && cloudCode;
+        const dormant = nativeCloudCode ? dormantIds(state, counts) : undefined;
+        const batchLimit = nativeCloudCode ? MAX_CLOUD_BATCHES : MAX_BATCHES;
+        let callsLeft = MAX_ORDINARY_CALLS;
+        let exhausted: Rejection | undefined;
         const budget = { raw: MAX_BYTES, stored: MAX_BYTES * 3 }; // stored cores also carry flattened text
         const fits = (rows: BiliMessage[]) => rows.every(m => {
             if ((m.text?.length ?? 0) + (m.googleThoughtSignature?.length ?? 0) > budget.raw) return false;
@@ -580,7 +587,7 @@ export function planGoogleSignedReplay(
         for (let i = 0; i < source.length; i++) {
             const first = source[i];
             if (!signedLead(first)) continue;
-            if (mode === "native" && cloudCode && source[i - 1]?.role === "assistant" && source[i - 1].text === " ") {
+            if (nativeCloudCode && source[i - 1]?.role === "assistant" && source[i - 1].text === " ") {
                 spaces.push(i - 1);
                 continue;
             }
@@ -592,9 +599,9 @@ export function planGoogleSignedReplay(
             const claims = rows.map(owners);
             // A collision can orphan the opposite side. Only unwrapped native
             // CloudCode admits a call-side hit without a covered response.
-            const missing = new Set(rows.filter((_, j) => claims[j] && (j >= n || allowCallHit)).map(m => m.toolCallId!));
+            const missing = new Set(rows.filter((_, j) => claims[j] && (j >= n || nativeCloudCode)).map(m => m.toolCallId!));
             if (!missing.has(first.toolCallId!) || claims.includes(null)) {
-                if (allowCallHit && missing.size && !claims.includes(null) && claims.slice(n).every(id => id === undefined)) {
+                if (nativeCloudCode && missing.size && !claims.includes(null) && claims.slice(n).every(id => id === undefined)) {
                     reactivations.push(i);
                     continue;
                 }
@@ -625,9 +632,18 @@ export function planGoogleSignedReplay(
                 reject(counts, "callCoverage");
                 continue;
             }
-            if (batches.length >= MAX_BATCHES) return reject(counts, "batchBudget");
-            if (!fits(rows)) return reject(counts, "byteBudget");
+            if (batches.length >= batchLimit) exhausted = "batchBudget";
+            else if (n > callsLeft) exhausted = "callBudget";
+            else if (!fits(rows)) exhausted = "byteBudget";
+            if (exhausted) {
+                reject(counts, exhausted);
+                if (!nativeCloudCode) return;
+                // A new collision may survive remint intact. Keep the prefix
+                // and let the final wire check refuse any outstanding split.
+                break;
+            }
             if (locate(source, rows, counts) !== i) return;
+            callsLeft -= n;
             batches.push({ rows, claims, missing });
         }
         const rendered = base !== source ? base : undefined;
@@ -637,10 +653,10 @@ export function planGoogleSignedReplay(
             if (!batches.every(batch => splitMatches(owners, batch))) return reject(counts, "snapshotCoverage");
             readingSnapshot = false;
         }
-        // Optional repairs share the remaining budget. A failed proof must
-        // never displace an ordinary batch, even if it appears first.
+        // Optional repairs still share the original eight attempts with
+        // ordinary batches. Never retry an exhausted budget.
         let attempts = batches.length;
-        for (const i of [...spaces, ...reactivations, ...oneSidedHits.keys()]) {
+        for (const i of exhausted ? [] : [...spaces, ...reactivations, ...oneSidedHits.keys()]) {
             try {
                 const pending = source[i].contentType === "tool-call";
                 const oneSided = oneSidedHits.get(i);
