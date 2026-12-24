@@ -66,8 +66,12 @@ function nativeReplayFor(
     const snapshot = (rendered !== undefined && rendered !== msgs) || featureEnabled("snapshotRender");
     const base = rendered ?? (snapshot ? maybeSnapshotView(session, msgs, { sessionId: session.id }) : msgs);
     // The loop may create its first block after prepare. Keep the wire check armed.
-    const plan = (snapshot && base === msgs) || !active ? undefined
-        : planGoogleSignedReplay(model, parsed.contents, msgs, base, session.state, session.id, snapshot ? getStore() : undefined, "native", cloudCode);
+    const dormantPrefix = cloudCode && !active && session.state.blocks.some(b => b.directBlockIds?.length === 1)
+        && msgs.some((m, i) => m.role === "assistant" && m.contentType === "text" && m.text?.trim()
+            && msgs[i + 1]?.contentType === "tool-call" && msgs[i + 1].wireIndex === m.wireIndex);
+    const plan = (snapshot && base === msgs) || (!active && !dormantPrefix) ? undefined
+        : planGoogleSignedReplay(model, parsed.contents, msgs, base, session.state, session.id,
+            snapshot ? getStore() : undefined, "native", cloudCode, dormantPrefix);
     return { replay: checkedGoogleReplay(parsed.contents, msgs, base, plan, log) };
 }
 

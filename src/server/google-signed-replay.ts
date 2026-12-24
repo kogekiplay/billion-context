@@ -1,5 +1,5 @@
-import { baseIdOf, summaryMessageId, type CompressionBlock, type CompressionState } from "acp-kernel";
-import { coreToGoogle, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody } from "acp-kernel/wire";
+import { baseIdOf, prune, renderVisibleRefs, summaryMessageId, type CompressionBlock, type CompressionState } from "acp-kernel";
+import { coreToGoogle, googleToCore, type BiliMessage, type GoogleContent, type GooglePart, type GoogleRequestBody } from "acp-kernel/wire";
 import type { SessionStore } from "../persist.js";
 import { GoogleSignedBatchError } from "../upstream-fail.js";
 
@@ -23,11 +23,12 @@ type Projection = {
 type Batch = Projection & {
     adjacent?: { proof: Projection; offset: number; collision: BiliMessage; owner: string; terminal: boolean };
     reactivated?: (state: CompressionState, owners: Coverage) => boolean;
+    prefixed?: { expected: BiliMessage[]; toolOffset: number; child: string };
 };
 
-// The folded space participates in source, coverage and snapshot checks.
-// Only the tools can survive or be restored.
+// Prefixes participate in the proof but are never reinserted.
 function toolRows(rows: BiliMessage[]): BiliMessage[] {
+    if (rows[0].role === "user") return rows.slice(2);
     return rows[0].contentType === "text" ? rows.slice(1) : rows;
 }
 
@@ -107,6 +108,17 @@ function sameRow(a: BiliMessage, b: BiliMessage): boolean {
         && a.text === b.text && (a.rawGoogleParts === b.rawGoogleParts || JSON.stringify(a.rawGoogleParts) === JSON.stringify(b.rawGoogleParts));
 }
 
+function sameText(m: BiliMessage, original: BiliMessage, state: CompressionState): boolean {
+    if (m.imagePart || m.imageBase64 || m.summaryOfBlockId || !sameRow({ ...m, text: original.text }, original)) return false;
+    if (original.text === m.text) return true;
+    if (!original.text || !m.text?.endsWith(original.text)) return false;
+    const ref = state.messageRefs.byRaw[original.id];
+    if (!ref || state.messageRefs.byRef[ref] !== original.id || !Number.isFinite(state.tokenSnapshot[ref])) return false;
+    const stamped = { ...original, ts: state.tsStamps?.[original.id] ?? original.ts };
+    const [rendered] = renderVisibleRefs([stamped], state, () => state.tokenSnapshot[ref], "text-only", stamped.ts === m.ts);
+    return rendered.text === m.text;
+}
+
 // Match the entire ordered projection, including negative evidence: neither
 // missing calls nor their results may occur elsewhere under the same ids.
 function locate(
@@ -122,9 +134,11 @@ function locate(
     const calls = new Set(tools.map(m => m.toolCallId));
     const wires = new Set(rows.map(m => m.wireIndex));
     if (ids.size !== rows.length || calls.size !== tools.length / 2) return fail(current ? "viewIdentity" : "sourceIdentity");
+    for (const row of expected) if (row.role === "system") ids.add(row.id);
     let start = -1;
     let seen = 0;
     let gap = 0;
+    let partsLeft = MAX_MESSAGES;
     for (let i = 0; i < view.length; i++) {
         const m = view[i];
         // Only the newly active summary may separate the preceding
@@ -134,13 +148,30 @@ function locate(
             gap = 1;
             continue;
         }
-        if (!ids.has(baseIdOf(m.id)) && !(m.toolCallId && calls.has(m.toolCallId))
-            && !wires.has(m.wireIndex)) continue;
+        if (!ids.has(baseIdOf(m.id)) && !(m.toolCallId && calls.has(m.toolCallId)) && !wires.has(m.wireIndex)) {
+            // The codec prefers the raw transport id even if a different
+            // core id was assigned to that row outside the projection.
+            if (rows[0].role === "user" && m.rawGoogleParts) {
+                partsLeft -= m.rawGoogleParts.length;
+                if (partsLeft < 0) return fail(current ? "viewBudget" : "messageBudget");
+                for (const raw of m.rawGoogleParts) {
+                    const part = raw as GooglePart | undefined;
+                    if (calls.has(part?.functionCall?.id) || calls.has(part?.functionResponse?.id)) {
+                        return fail(current ? "viewIdentity" : "sourceIdentity");
+                    }
+                }
+            }
+            continue;
+        }
         if (start === -1) start = i;
         const original = expected[seen];
         if (i !== start + seen + gap || !original) return fail(current ? "viewOrder" : "sourceOrder");
         if (m.ledgerSeq !== original.ledgerSeq) return fail(current ? "viewStamp" : "sourceStamp");
         seen++;
+        if (current && original.contentType === "text" && rows[0].role === "user") {
+            if (!sameText(m, original, current)) return fail(original.role === "system" ? "viewSummary" : "viewIdentity");
+            continue;
+        }
         if (sameRow(m, original)) continue;
         // Emergency truncation clips the display text. Google still sends the
         // original raw functionResponse, which must match byte for byte.
@@ -210,13 +241,14 @@ function originalBatch(
     // model call run qualifies. The same physical part and pairing checks
     // still apply, and no role is rewritten on the input.
     let allowModelResults = native && cloudCode;
-    const space = native && cloudCode && source[start].contentType === "text";
+    const prefixed = native && cloudCode && source[start].contentType === "text";
     const reactivation = shape !== "ordinary";
-    const strict = space || reactivation;
-    let pos = space ? start + 1 : start;
+    const strict = prefixed || reactivation;
+    const firstCall = prefixed ? start + 1 : start;
+    let pos = firstCall;
     for (let i = wire; i < contents.length; i++) {
         const { role, parts } = contents[i];
-        const offset = space && i === wire ? 1 : 0;
+        const offset = prefixed && i === wire ? 1 : 0;
         if (!Array.isArray(parts) || parts.length <= offset) return reject(counts, "sourceShape");
         const calling = !!parts[offset].functionCall;
         if (strict && (i > wire + 1 || calling !== (i === wire) || role !== "model"
@@ -254,7 +286,7 @@ function originalBatch(
             } else {
                 const fr = part.functionResponse!;
                 if (calls.get(fn.id) !== fn.name || results.has(fn.id) || row.role !== "tool" || row.contentType !== "tool-result") return reject(counts, "sourceIdentity");
-                if ((!native || reactivation) && source[start + results.size].toolCallId !== fn.id) return reject(counts, "sourceOrder");
+                if ((!native || reactivation) && source[firstCall + results.size].toolCallId !== fn.id) return reject(counts, "sourceOrder");
                 if (fr.response == null || (fr.parts !== undefined && (!Array.isArray(fr.parts) || fr.parts.length))
                     || Object.keys(part).length !== 1) return reject(counts, "sourceShape");
                 results.add(fn.id);
@@ -441,6 +473,105 @@ function reactivationOwners(
         [b.blockId, b.runId, b.createdAt, b.tier, b.compressCallId, b.startSeq, b.endSeq, b.directMessageIds, b.effectiveMessageIds])) };
 }
 
+function prefixedRows(contents: GoogleContent[], source: BiliMessage[], start: number, counts: Counts) {
+    const user = source[start], prefix = source[start + 1];
+    const wire = user?.wireIndex;
+    if (wire === undefined || !Number.isSafeInteger(wire) || wire < 0 || user.role !== "user" || contents[wire]?.role !== "user"
+        || contents[wire].parts.length !== 1 || Object.keys(contents[wire]).length !== 2
+        || prefix.role !== "assistant" || prefix.wireIndex !== wire + 1) return reject(counts, "sourceAdjacent");
+    for (const row of [user, prefix]) {
+        const part = contents[row.wireIndex!]?.parts[0];
+        if (row.contentType !== "text" || !row.text?.trim() || row.text !== part?.text || Object.keys(part).length !== 1
+            || row.rawGoogleParts?.length !== 1 || row.rawGoogleParts[0] !== part || row.imagePart || row.imageBase64) {
+            return reject(counts, "sourceReference");
+        }
+    }
+    const batch = originalBatch(contents, source, start + 1, true, true, counts, "reactivation");
+    if (!batch) return;
+    const next = contents[wire + 3], after = source[start + 1 + batch.length];
+    if ((next || after) && (!after || !next?.parts.length || after.wireIndex !== wire + 3
+        || after.rawGoogleParts?.[0] !== next.parts[0]
+        || !(next.role === "user" && after.role === "user" || next.role === "model" && after.role === "assistant"))) {
+        return reject(counts, "sourceAdjacent");
+    }
+    return [user, ...batch];
+}
+
+// A dormant leaf owns only the lead result. Its sole consumer owns the
+// other collisions directly. Prove the union, including absent history,
+// before treating either an activation or an already active retry alike.
+function nestedOwner(state: CompressionState, source: BiliMessage[], rows: BiliMessage[]) {
+    const tools = toolRows(rows);
+    const n = tools.length / 2;
+    const lead = tools[n].id;
+    const ids = new Set(rows.map(m => m.id));
+    const seen = new Set<string>(), consumed = new Set<string>();
+    let parent: CompressionBlock | undefined, child: CompressionBlock | undefined;
+    let remaining = MAX_MESSAGES - state.blocks.length;
+    for (const b of state.blocks) {
+        remaining -= b.effectiveMessageIds.length + b.directMessageIds.length + b.directBlockIds.length;
+        if (remaining < 0 || seen.has(b.blockId)) return;
+        seen.add(b.blockId);
+        for (const id of b.directBlockIds) {
+            if (consumed.has(id)) return;
+            consumed.add(id);
+        }
+        if (!b.effectiveMessageIds.includes(lead)) {
+            if (b.effectiveMessageIds.some(id => ids.has(baseIdOf(id))) || b.directMessageIds.some(id => ids.has(baseIdOf(id)))) return;
+            continue;
+        }
+        if (!b.blockId || !b.runId || typeof b.active !== "boolean" || b.tier !== 1 || b.expanded || b.retired || b.restoredInline
+            || b.startSeq !== undefined || b.endSeq !== undefined) return;
+        if (!b.directBlockIds.length && !child && !b.active) child = b;
+        else if (b.directBlockIds.length === 1 && !parent) parent = b;
+        else return;
+    }
+    if (!parent || !child || consumed.has(parent.blockId) || parent.directBlockIds[0] !== child.blockId
+        || parent.runId !== child.runId || parent.compressCallId !== child.compressCallId) return;
+    const inherited = new Set(child.directMessageIds);
+    const union = new Set([...child.directMessageIds, ...parent.directMessageIds]);
+    for (const [block, expected, size] of [[child, inherited, child.directMessageIds.length],
+        [parent, union, child.directMessageIds.length + parent.directMessageIds.length]] as const) {
+        if (expected.size !== size || new Set(block.effectiveMessageIds).size !== size || block.effectiveMessageIds.length !== size
+            || block.effectiveMessageIds.some(id => baseIdOf(id) !== id || !expected.has(id))) return;
+    }
+    if (source.length > MAX_MESSAGES || !inherited.has(lead) || source.some(m => union.has(baseIdOf(m.id))
+        && (!ids.has(m.id) || inherited.has(m.id) && m.id !== lead))) return;
+    const owner = parent.blockId;
+    const claims = rows.map(m => union.has(m.id) ? owner : undefined);
+    const hits = tools.filter(m => union.has(m.id));
+    const missing = new Set(hits.map(m => m.toolCallId!));
+    if (claims[0] || claims[1] || missing.size !== hits.length || missing.size >= n
+        || !hits.some(m => m.role === "assistant") || !hits.some(m => m.role === "tool" && m.id !== lead)) return;
+    if (state.absorbed?.some(a => tools.some(m => m.toolCallId === a.toolCallId))) return;
+    const key = JSON.stringify([parent, child].map(b => [b.blockId, b.runId, b.createdAt, b.compressCallId, b.directBlockIds,
+        b.directMessageIds, b.effectiveMessageIds, b.summary, b.topic, b.startRef, b.endRef]));
+    return { parent, child, claims, missing, key };
+}
+
+// A live snapshot replaces the covered rows with one empty anchor. Re-run
+// prune on just this proven window to get the exact summary and its safe
+// position, which can differ from the non-snapshot input.
+function prefixedProjection(
+    batch: Batch, parent: CompressionBlock, child: CompressionBlock, state: CompressionState,
+    rendered: BiliMessage[] | undefined, counts: Counts,
+): Batch["prefixed"] {
+    const { rows, claims, missing } = batch;
+    const summary = summaryMessageId(parent.blockId);
+    const input = rows.filter((_, j) => !rendered || !claims[j]);
+    if (rendered && parent.active) {
+        const last = claims.lastIndexOf(parent.blockId);
+        input.splice(last + 1 - missing.size, 0, { id: summary, role: "system", contentType: "text", text: "" });
+    }
+    if (rendered && (rendered.length > MAX_MESSAGES || locate(rendered, rows, counts, input) < 0)) return;
+    const expected = prune(input, { ...state, blocks: [{ ...parent, active: true }] });
+    const survivors = rows.filter(m => !m.toolCallId || !missing.has(m.toolCallId));
+    const at = expected.findIndex(m => m.id === summary);
+    if ((at !== 1 && at !== survivors.length) || expected.length !== survivors.length + 1
+        || survivors.some((m, j) => m !== expected[j < at ? j : j + 1])) return reject(counts, "viewSummary");
+    return { expected, toolOffset: expected.findIndex(m => m.contentType === "tool-call"), child: summaryMessageId(child.blockId) };
+}
+
 function genuineSignature(value: unknown): boolean {
     const signature = typeof value === "string" ? value.trim() : "";
     return signature !== "" && signature !== "skip_thought_signature_validator";
@@ -621,6 +752,7 @@ export function checkedGoogleReplay(
 export function planGoogleSignedReplay(
     model: string | undefined, contents: GoogleContent[], source: BiliMessage[], base: BiliMessage[],
     state: CompressionState, sessionId: string, snapshot?: Snapshot, mode: "paired" | "native" = "paired", cloudCode = false,
+    dormantPrefixOnly = false,
 ): GoogleSignedReplay | undefined {
     const counts: Counts = {};
     planning.set(source, counts);
@@ -634,6 +766,7 @@ export function planGoogleSignedReplay(
         const batches: Batch[] = [];
         const spaces: number[] = [];
         const reactivations: number[] = [];
+        const prefixes: number[] = [];
         const oneSidedHits = new Map<number, OneSided>();
         const nativeCloudCode = mode === "native" && cloudCode;
         const dormant = nativeCloudCode ? dormantIds(state, counts) : undefined;
@@ -649,6 +782,14 @@ export function planGoogleSignedReplay(
         for (let i = 0; i < source.length; i++) {
             const first = source[i];
             if (!signedLead(first)) continue;
+            const before = source[i - 1];
+            if (dormant && source[i - 2]?.role === "user" && before.role === "assistant" && before.contentType === "text"
+                && before.wireIndex === first.wireIndex && before.text?.trim() && first.wireIndex !== undefined) {
+                const width = contents[first.wireIndex]?.parts?.length - 1;
+                if (width >= 2 && source[i + width] && dormant.has(source[i + width].id)) prefixes.push(i - 2);
+                continue;
+            }
+            if (dormantPrefixOnly) continue;
             if (nativeCloudCode && source[i - 1]?.role === "assistant" && source[i - 1].text === " ") {
                 spaces.push(i - 1);
                 continue;
@@ -718,8 +859,43 @@ export function planGoogleSignedReplay(
         // Optional repairs still share the original eight attempts with
         // ordinary batches. Never retry an exhausted budget.
         let attempts = batches.length;
-        for (const i of exhausted ? [] : [...spaces, ...reactivations, ...oneSidedHits.keys()]) {
+        for (const i of exhausted ? [] : [...spaces, ...reactivations, ...oneSidedHits.keys(), ...prefixes]) {
             try {
+                if (source[i].role === "user") {
+                    const rows = prefixedRows(contents, source, i, counts);
+                    if (!rows) continue;
+                    if (++attempts > MAX_BATCHES) { reject(counts, "batchBudget"); break; }
+                    if (!fits(rows)) { reject(counts, "byteBudget"); break; }
+                    if (locate(source, rows, counts) !== i) continue;
+                    const wire = rows[0].wireIndex!;
+                    const decoded = googleToCore({ contents: contents.slice(wire, wire + 3) }).msgs;
+                    if (decoded.length !== rows.length || decoded.some((m, j) => !sameRow({ ...m, wireIndex: m.wireIndex! + wire }, rows[j]))) {
+                        reject(counts, "sourceIdentity");
+                        continue;
+                    }
+                    const prior = nestedOwner(state, source, rows);
+                    if (!prior) { reject(counts, "coverageVeto"); continue; }
+                    const { parent, child, claims, missing } = prior;
+                    const batch: Batch = { rows, claims: parent.active ? claims : rows.map(() => undefined), missing };
+                    if (snapshot ? !verifySnapshot(snapshot, sessionId, [batch], budget, rendered) : rows.some(m => m.ledgerSeq !== undefined)) {
+                        reject(counts, "snapshotRejected");
+                        continue;
+                    }
+                    if (!splitMatches(owners, batch)) { reject(counts, "snapshotCoverage"); continue; }
+                    batch.prefixed = prefixedProjection(batch, parent, child, state, rendered, counts);
+                    if (!batch.prefixed) continue;
+                    batch.claims = claims;
+                    const bytes = JSON.stringify(rows);
+                    const stamped = snapshot && JSON.stringify(batch.rows);
+                    batch.reactivated = current => {
+                        if (source.length > MAX_MESSAGES || (stamped && JSON.stringify(batch.rows) !== stamped)
+                            || JSON.stringify(prefixedRows(contents, source, i, {})) !== bytes || locate(source, rows, {}) !== i) return false;
+                        const now = nestedOwner(current, source, rows);
+                        return now?.parent.active === true && now.key === prior.key;
+                    };
+                    batches.push(batch);
+                    continue;
+                }
                 const pending = source[i].contentType === "tool-call";
                 const oneSided = oneSidedHits.get(i);
                 const batch = cloudOptionalBatch(contents, source, i, owners, counts, oneSided);
@@ -796,18 +972,22 @@ export function planGoogleSignedReplay(
                             reject(attempt, "viewCoverage");
                             continue;
                         }
-                        const { claims, rows, missing, adjacent } = batch;
+                        const { claims, rows, missing, adjacent, prefixed } = batch;
                         const projection = adjacent?.proof ?? batch;
                         if (projection.claims.some(id => id && !summaries.has(summaryMessageId(id)))) {
                             reject(attempt, "viewSummary");
                             continue;
                         }
                         const tools = toolRows(rows);
-                        const survivors = toolRows(projection.rows).filter(m => !projection.missing.has(m.toolCallId!));
+                        const survivors = prefixed?.expected ?? toolRows(projection.rows).filter(m => !projection.missing.has(m.toolCallId!));
                         let start: number;
                         try {
                             if (batch.reactivated && ((!initial && !confirmed.has(batch)) || !batch.reactivated(current, active))) {
                                 reject(attempt, "viewCoverage");
+                                continue;
+                            }
+                            if (prefixed && out.some(m => baseIdOf(m.id) === prefixed.child)) {
+                                reject(attempt, "viewSummary");
                                 continue;
                             }
                             const separator = adjacent ? {
@@ -821,6 +1001,7 @@ export function planGoogleSignedReplay(
                             continue;
                         }
                         if (start < 0) continue;
+                        if (prefixed) start += prefixed.toolOffset;
                         if (batch.reactivated) confirmed.add(batch);
                         if (out === view) out = view.slice();
                         for (let i = 0; i < tools.length; i++) {
