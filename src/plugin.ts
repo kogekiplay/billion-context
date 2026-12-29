@@ -20,6 +20,8 @@ import { salvageCompressArgs } from "./plugin-compress-salvage.js";
 import { absorbEnabled, effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { effectiveRulesEnabled, rulesEnabled } from "./rules-feature.js";
 import { executeProxyToolAsync } from "./loop/core.js";
+import { createGoogleTurnGuard, googleHandoffJson, guardGoogleJson, GOOGLE_TURN_STOP_NOTICE, type GoogleTurnFrame } from "./loop/adapter-google.js";
+import { googleResponseBody } from "./v1internal.js";
 import type { ProxyToolResult } from "./proxy-tool-result.js";
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
 import { composeStreamFilters, containsBiliInternalText, containsEchoResidue, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, containsToolCallXmlFragment, createBiliArtifactFilter, createIdentityStreamFilter, createMarkerLineFilter, createTagEchoFilter, isOrphanMarkupText, mayStartBiliInternal, mayStartDegenerateRenderTag, mayStartMarkerLine, mayStartRenderTag, mayStartToolCallEmission, stripAcpTags, stripAnthropicText, stripOpenaiChatText, stripResponsesText, type TagEchoFilter } from "./loop/tag-echo-filter.js";
@@ -3009,10 +3011,18 @@ export async function pipePluginChatWithStrip(
     // #870 in-band stream error. Threaded from ProxyOptions.degenerateTurn
     // (compat.degenerateTurn / BILI_DEGENERATE_TURN).
     degenerateTurn?: "error" | "passthrough",
+    googleCandidateCount?: number,
 ): Promise<void> {
     let reader = stream.getReader();
     let decoder = new TextDecoder("utf-8");
     let buf = "";
+    let google = protocol === "google" ? createGoogleTurnGuard(googleCandidateCount) : undefined;
+    const startRetry = (next: ReadableStream<Uint8Array>) => {
+        reader = next.getReader();
+        decoder = new TextDecoder("utf-8");
+        buf = "";
+        if (google) google = createGoogleTurnGuard(googleCandidateCount);
+    };
     const acc: UsageSample = {};
     let replyPart = 0;
     let lastReplyEntry = "";
@@ -3351,9 +3361,7 @@ export async function pipePluginChatWithStrip(
         } catch {
             /* already closed */
         }
-        reader = next.getReader();
-        decoder = new TextDecoder("utf-8");
-        buf = "";
+        startRetry(next);
         return true;
     };
     /** #2171: one-shot re-issue when the upstream stream dies having delivered
@@ -3396,9 +3404,7 @@ export async function pipePluginChatWithStrip(
         } catch {
             /* already closed */
         }
-        reader = next.getReader();
-        decoder = new TextDecoder("utf-8");
-        buf = "";
+        startRetry(next);
         return true;
     };
     /** #5951: one-shot re-issue for a cut that landed after reasoning and nothing
@@ -3455,9 +3461,7 @@ export async function pipePluginChatWithStrip(
         } catch {
             /* already closed */
         }
-        reader = next.getReader();
-        decoder = new TextDecoder("utf-8");
-        buf = "";
+        startRetry(next);
         return true;
     };
     // #2328 Q2/Q4: the diag snapshot riding every truncation emit below. Built
@@ -3963,7 +3967,8 @@ export async function pipePluginChatWithStrip(
      *  parts are handled the way the OpenAI/Anthropic processors handle
      *  choices/content blocks — one filter keyed per (candidate index, field) —
      *  and a `finishReason` chunk is this wire's terminal event. */
-    const processGoogle = (ev: Record<string, unknown>, rawEvent: string): string => {
+    const processGoogle = (frame: GoogleTurnFrame): string => {
+        const { parsed: ev, raw: rawEvent, outer, changed } = frame;
         if (typeof ev["modelVersion"] === "string") lastChunkMeta = { ...lastChunkMeta, modelVersion: ev["modelVersion"] };
         // A top-level `error` object is Gemini's other terminal shape (HTTP-level
         // failures arrive mid-stream too): the client throws on it, so the turn
@@ -3992,7 +3997,7 @@ export async function pipePluginChatWithStrip(
                 // the synthetic tail (see syntheticTail).
                 finalFinishReason = cand["finishReason"] as string;
                 sawTerminal = true;
-                lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
+                if (!google?.clipped.size) lastChunkMeta = { ...lastChunkMeta, finishReason: finalFinishReason };
                 isTerminal = true;
             }
             const content = cand["content"];
@@ -4009,15 +4014,15 @@ export async function pipePluginChatWithStrip(
                     // name is final here (#1501). Observe-only — bytes untouched.
                     const fcObj = p["functionCall"] && typeof p["functionCall"] === "object" ? p["functionCall"] as Record<string, unknown> : undefined;
                     const fcArgs = fcObj && fcObj["args"] !== null && typeof fcObj["args"] === "object" ? JSON.stringify(fcObj["args"]) : "";
-                    seenToolCalls.set(`cand:${ci}/part:${pi}`, {
-                        label: `candidate=${ci}/part=${pi}`,
+                    seenToolCalls.set(`cand:${index}/call:${seenToolCalls.size}`, {
+                        label: `candidate=${index}/part=${pi}`,
                         id: "",
                         name: fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "",
                         argsLen: fcArgs.length,
                         frags: 1,
                         args: fcArgs,
                     });
-                    if (protocol !== "google" || ci === 0) {
+                    if (index === 0) {
                         setReplyTool(`google_${++replyTool}`, fcObj && typeof fcObj["name"] === "string" ? fcObj["name"] : "", typeof fcObj?.["id"] === "string" ? fcObj["id"] : "", fcArgs, true);
                     }
                 }
@@ -4026,15 +4031,13 @@ export async function pipePluginChatWithStrip(
                 if (typeof raw !== "string") continue;
                 // #1546: an empty-string part carries no text — see processOpenai.
                 if (raw.length > 0) hadText = true;
-                // A reasoning part streams through the same machine under its own
-                // field, so an interleaved thought/text pair in one frame never
-                // shares held-back state.
+                // KDD #10: thoughts and signed prose bypass tag filtering.
                 const field = p["thought"] === true ? "thinking" : "text";
                 const signed = typeof p["thoughtSignature"] === "string" && p["thoughtSignature"].length > 0;
                 // Whole-field tool-call emission on an absorb-instructed
                 // request (m00885) — see processOpenai. Degenerate-close
                 // residue (#2190) rides the same routing.
-                if (signed || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
+                if (signed || p["thought"] === true || (!mayStartRenderTag(raw) && !mayStartMarkerLine(raw) && !mayStartBiliInternal(raw) && !mayStartDegenerateRenderTag(raw) && !(absorbInstructed === true && mayStartToolCallEmission(raw)) && !anyPending())) {
                     if (raw.length > 0) {
                         keptText = true;
                         appendReply(field, index, raw);
@@ -4116,6 +4119,11 @@ export async function pipePluginChatWithStrip(
         // #1546: drain held tails ahead of the terminal (finishReason) chunk so
         // nothing lands after it — parts THIS chunk carried were folded above.
         const drain = isTerminal && anyPending() ? flushTails() : "";
+        if (google?.recordOutput(frame, rebuilt ?? ev)) {
+            appendReply("text", 0, GOOGLE_TURN_STOP_NOTICE);
+            visibleTextChars += GOOGLE_TURN_STOP_NOTICE.length;
+            answerProse += GOOGLE_TURN_STOP_NOTICE;
+        }
         if (rebuilt) {
             // Text carried was entirely stripped away: drop the whole chunk
             // instead of forwarding an empty text part — but only when EVERY
@@ -4123,8 +4131,9 @@ export async function pipePluginChatWithStrip(
             // finishReason / functionCall / usageMetadata sibling must survive,
             // the chat processor's #463 rule).
             if (droppedText && !keptText && !googleFrameHasNonText(rebuilt)) return "";
-            return drain + rebuildEvent(rawEvent, rebuilt);
+            return drain + rebuildEvent(rawEvent, ev === outer ? rebuilt : { ...outer, response: rebuilt });
         }
+        if (changed) return drain + rebuildEvent(rawEvent, outer);
         // #2248: raw exit — text outside managed parts never enters the filter.
         // Frames carrying non-text parts (functionCall/functionResponse, ...) hold
         // structured or user data (#1039) and are excluded from the audit.
@@ -4135,6 +4144,19 @@ export async function pipePluginChatWithStrip(
         // so the remainder reached the host as prose (the #5192 shape).
         if (!hadText && anyPending() && googleFrameHasNonText(ev)) return flushTails() + rawEvent + "\n\n";
         return rawEvent + "\n\n";
+    };
+    // Guard the raw parts before processGoogle can publish a tool witness,
+    // capture the handoff reply, or strip a confirming ACP opener.
+    const forwardGoogle = async (frames: GoogleTurnFrame[]) => {
+        for (const frame of frames) {
+            const { parsed } = frame;
+            if (parsed.error) sawReplyError = true;
+            const sample = usageFromSseEvent(parsed);
+            if (sample) mergeUsageSample(acc, sample);
+            const out = processGoogle(frame);
+            if (!google?.clipped.size && finalFinishReason && await retryEmptyTurn(finalFinishReason.toLowerCase())) return;
+            if (out) await write(out);
+        }
     };
     try {
         let pendingFinal: string | null = null;
@@ -4150,7 +4172,18 @@ export async function pipePluginChatWithStrip(
                 throw e;
             }
             const { done, value } = step;
-            if (done) {
+            if (done && google && buf.endsWith("\r")) {
+                // A lone CR can finish the event that confirms a held role.
+                // Re-drive it first. The closed reader reports EOF again,
+                // unless the terminal legitimately started a fresh attempt.
+                pendingFinal = finalizeSseLineEndings(buf);
+                buf = "";
+            } else if (done) {
+                if (google) {
+                    const attempt = google;
+                    await forwardGoogle(google.flush());
+                    if (attempt !== google) continue;
+                }
                 // #2171: an EOF with nothing client-visible yet is safely
                 // re-issuable — try the one-shot retry before giving up.
                 if (!hostOwnsTruncationRecovery && !sawTerminal && !res.destroyed && !res.writableEnded && ((await retryZeroByteCut()) || (await retryReasoningOnlyCut()))) continue;
@@ -4176,6 +4209,11 @@ export async function pipePluginChatWithStrip(
                     const jsonStr = dataLines.map((l) => l.slice(5).replace(/^ /, "")).join("\n").trim();
                     if (!jsonStr) continue;
                     if (jsonStr === "[DONE]") {
+                        if (google) {
+                            const attempt = google;
+                            await forwardGoogle(google.flush());
+                            if (attempt !== google) continue;
+                        }
                         diagEvents++;
                         diagPushType("[DONE]");
                         sawTerminal = true;
@@ -4209,6 +4247,15 @@ export async function pipePluginChatWithStrip(
                         diagPushType(typeof fr === "string" ? `chunk:finish=${fr}` : "chunk");
                     } else diagPushType("frame");
                     if (retryFraming(ev)) continue;
+                    if (google) {
+                        await forwardGoogle(google.push(ev, rawEvent));
+                        if (google.complete) {
+                            buf = "";
+                            void reader.cancel().catch(() => {});
+                            break;
+                        }
+                        continue;
+                    }
                     if (ev["error"] || ev["type"] === "error") sawReplyError = true;
                     if (protocol === "anthropic" && ev["type"] === "content_block_start") blocksForwarded++;
                     // After the retryFraming gate: only the first attempt's
@@ -4236,22 +4283,6 @@ export async function pipePluginChatWithStrip(
                                 }
                             }
                         }
-                    } else if (protocol === "google") {
-                        // #2769: Gemini stamps its terminal reasons in UPPERCASE
-                        // ("STOP"): normalize for the clean-stop gate so the
-                        // #732/#821 machinery reaches this wire. finalFinishReason
-                        // keeps the raw value for diag/warn (processGoogle sets it
-                        // to the same value below).
-                        const candidates = ev["candidates"];
-                        if (Array.isArray(candidates)) {
-                            for (const c of candidates) {
-                                const fr = c && typeof c === "object" ? (c as Record<string, unknown>)["finishReason"] : undefined;
-                                if (typeof fr === "string" && fr.length > 0) {
-                                    finalFinishReason = fr;
-                                    turnTerminal = fr.toLowerCase();
-                                }
-                            }
-                        }
                     }
                     const sample = usageFromSseEvent(ev);
                     if (sample) mergeUsageSample(acc, sample);
@@ -4259,9 +4290,7 @@ export async function pipePluginChatWithStrip(
                     // the uncompressed baseline. Patch `ev` BEFORE the tag-echo
                     // processors run and only rebuild when they return the event
                     // verbatim — otherwise their render-tag stripping is lost.
-                    const out = protocol === "anthropic" ? processAnthropic(ev, rawEvent)
-                        : protocol === "google" ? processGoogle(ev, rawEvent)
-                        : processOpenai(ev, rawEvent);
+                    const out = protocol === "anthropic" ? processAnthropic(ev, rawEvent) : processOpenai(ev, rawEvent);
                     // The gate runs AFTER this event is processed: a coalesced chunk
                     // can carry content AND the finish reason, so its own text has to
                     // count before the turn may be called empty. The event's output is
@@ -4270,7 +4299,7 @@ export async function pipePluginChatWithStrip(
                     if (out.length > 0) await write(offsetRetryIndices(out));
                 }
             }
-            if (done) break;
+            if ((done && !google) || google?.complete) break;
             if (res.destroyed || res.writableEnded) break;
         }
         // #721: upstream EOF without a terminal event must not close the
@@ -5463,9 +5492,8 @@ function rebuildEvent(rawEvent: string, ev: Record<string, unknown>): string {
     return replaced ? out.join("\n") + "\n\n" : `data: ${JSON.stringify(ev)}\n\n`;
 }
 
-// Plugin-passthrough parity for the Gemini wire: strip the model prose that
-// lives in `candidates[*].content.parts[*].text` — both plain text parts and
-// `thought:true` reasoning parts share that one field. Mirrors
+// Plugin-passthrough parity for the Gemini wire: strip only unsigned model
+// prose in `candidates[*].content.parts[*].text`. Mirrors
 // stripOpenaiChatText / stripAnthropicText; mutates in place (the returned
 // reference is the input's).
 function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string): T {
@@ -5498,18 +5526,6 @@ function stripGoogleChunk<T>(obj: T, drop: boolean = false, requestText?: string
         };
     });
     return obj;
-}
-
-// Without `alt=sse` a Gemini streaming response is a JSON ARRAY of the same
-// chunk objects, so the non-stream strip applies to each element as well.
-function stripGoogleText<T>(obj: T, drop: boolean = false, requestText?: string): T {
-    if (Array.isArray(obj)) {
-        obj.forEach((c) => {
-            stripGoogleChunk(c, drop, requestText);
-        });
-        return obj;
-    }
-    return stripGoogleChunk(obj, drop, requestText);
 }
 
 export async function pipePluginJson(
@@ -5548,8 +5564,19 @@ export async function pipePluginJson(
     const text = Buffer.concat(chunks).toString("utf8");
     let json: Record<string, unknown> | undefined;
     let mutated = false;
+    let frames: Record<string, unknown>[] = [];
+    const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
+    const stripEcho = dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text);
     try {
         json = JSON.parse(text) as Record<string, unknown>;
+        if (protocol === "google") {
+            mutated = stripEcho;
+            const clipped = guardGoogleJson(json, stripEcho ? frame => stripGoogleChunk(frame, dropEmission, requestText) : undefined);
+            mutated ||= clipped.size > 0;
+            frames = (Array.isArray(json) ? json : [json]).map(googleResponseBody);
+        } else {
+            frames = [json];
+        }
         const usage = json["usage"] as Record<string, unknown> | undefined;
         let sawInputSample = false;
         if (session && usage) {
@@ -5578,8 +5605,12 @@ export async function pipePluginJson(
         // feed it too, so a `:generateContent` turn also anchors
         // lastInputTokens for the nudge/fit decisions.
         if (session && !usage) {
-            const sample = googleUsageSample(json);
-            if (sample && sample.inputTokens !== undefined) {
+            const sample: UsageSample = {};
+            for (const frame of frames) {
+                const usage = googleUsageSample(frame);
+                if (usage) mergeUsageSample(sample, usage);
+            }
+            if (sample.inputTokens !== undefined) {
                 applyUsageSample(session, sample, protocol, upstreamOrigin);
                 markDirty(session);
                 sawInputSample = true;
@@ -5593,14 +5624,11 @@ export async function pipePluginJson(
         // #1685: a non-streaming plugin response still carries the model's
         // complete tool calls — same witness feed as the SSE pipes, from the
         // one full-body parse this path already does. Observe-only (#1039).
-        if (session) recordJsonToolWitnesses(session.id, json, protocol);
+        if (session) {
+            for (const frame of frames) recordJsonToolWitnesses(session.id, frame, protocol);
+        }
     } catch { /* non-JSON body — forward verbatim */ }
-        // #2190: degenerate-close residue never trips RENDER_TAG_DETECT — check its shape too.
-        // m00885: an absorb-instructed turn may answer with a whole-field
-        // tool-call emission written as prose — the raw-body probe is
-        // escape-tolerant so it fires on the serialized JSON too.
-        const dropEmission = absorbInstructed === true && containsToolCallEmissionText(text);
-        if (json && (dropEmission || containsRenderTagText(text) || containsMarkerLineText(text) || containsBiliInternalText(text) || containsEchoResidue(text))) {
+    if (json && protocol !== "google" && stripEcho) {
         // #206 parity for the non-streaming plugin path: the compress loop's
         // JSON branch strips render tags from every round; a verbatim plugin
         // JSON response would re-feed the model's tag echoes. Strips mutate in
@@ -5608,12 +5636,11 @@ export async function pipePluginJson(
         // parse, one reserialize.
         json = protocol === "responses" ? stripResponsesText(json, dropEmission, requestText)
             : protocol === "anthropic" ? stripAnthropicText(json, dropEmission, requestText)
-            : protocol === "google" ? stripGoogleText(json, dropEmission, requestText)
             : stripOpenaiChatText(json, dropEmission, requestText);
         mutated = true;
     }
     if (json && !res.destroyed) {
-        captureHandoffJson(reply, protocol, json);
+        captureHandoffJson(reply, protocol, reply && protocol === "google" ? googleHandoffJson(frames) : json);
         reply?.save();
     }
     if (mutated && json) {

@@ -14,6 +14,7 @@ import { _resetSessionsForTest, peekSession } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
 import { __resetIncrementalLaneForTests } from "../src/incremental-lane.ts";
+import { DecodedRequestAdmission, LARGE_DECODED_ADMISSION_BYTES } from "../src/request-body-budget.ts";
 
 process.env.NODE_ENV = "test";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-incr-"));
@@ -113,6 +114,48 @@ async function harness(storageMode: "full" | "legacy", opts: { upstreamDelayMs?:
 
 const userTurn = (n: number, text = "hello") => ({ id: `u${n}`, role: "user", contentType: "text", content: text.repeat(400) });
 const assistantTurn = (n: number) => ({ id: `a${n}`, role: "assistant", contentType: "text", content: `model answer ${n}` });
+
+for (const entry of ["direct", "marker divert"]) {
+    test(`incremental ${entry}: an acknowledged large turn leaves both decode slots reusable`, { timeout: 10_000 }, async (t) => {
+        if (entry === "marker divert") {
+            const prior = process.env.BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS;
+            process.env.BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS = "1";
+            t.after(() => {
+                if (prior === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS;
+                else process.env.BILI_ROLLOUT_PLUGIN_INCREMENTAL_TURNS = prior;
+            });
+        }
+        const h = await harness("full");
+        t.after(h.close);
+        const large = LARGE_DECODED_ADMISSION_BYTES + 1;
+        const { observe, release } = DecodedRequestAdmission.prototype;
+        let admitted: DecodedRequestAdmission | undefined;
+        t.after(() => admitted?.release());
+        t.mock.method(DecodedRequestAdmission.prototype, "observe", function (this: DecodedRequestAdmission) {
+            observe.call(this, large);
+            admitted = this;
+        }, { times: 1 });
+        // The ack can reach the client before the outer handler's finally runs.
+        const finished = new Promise<void>((resolve) => {
+            t.mock.method(DecodedRequestAdmission.prototype, "release", function (this: DecodedRequestAdmission) {
+                release.call(this);
+                resolve();
+            }, { times: 1 });
+        });
+        const seed = { sinceSeq: 0, messages: [userTurn(1)] };
+        const reply = entry === "direct" ? await h.turn(seed) : await h.markerTurn(h.path, { ...seed, conversationId: "large-marker" });
+        assert.equal(reply.status, 200);
+        assert.equal("headers" in reply ? Number(reply.headers.get("x-bili-applied-seq")) : reply.appliedSeq, 1);
+        assert.equal(h.forwarded.length, 1);
+        await finished;
+        assert.ok(admitted, "the assembled request consumed a large slot");
+        for (let i = 0; i < 2; i++) {
+            const slot = new DecodedRequestAdmission();
+            t.after(() => slot.release());
+            slot.observe(large);
+        }
+    });
+}
 
 test("incremental lane: seed → delta → upstream receives the assembled full history; ack advances", async () => {
     const h = await harness("full");

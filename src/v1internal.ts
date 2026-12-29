@@ -100,16 +100,22 @@ export function isV1BackgroundSideRequest(meta: Record<string, unknown>, inner: 
     return model.includes("flash-lite");
 }
 
+// Keep the outer object for passthrough/array replies. Only the proxy loop
+// consumes the inner object in isolation and synthesizes a new envelope.
+export function googleResponseBody(frame: Record<string, unknown>): Record<string, unknown> {
+    const inner = frame?.response;
+    return inner && typeof inner === "object" && !Array.isArray(inner)
+        ? inner as Record<string, unknown> : frame;
+}
+
 // Inbound unwrap: pull the GenerateContentResponse out of `response`. No-op when
 // not enveloped, so repeated application and non-v1 traffic pass through intact.
 export function unwrapV1ResponseJson(json: string): string {
     try {
         const obj = JSON.parse(json) as unknown;
         if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-            const resp = (obj as Record<string, unknown>).response;
-            if (resp && typeof resp === "object" && !Array.isArray(resp)) {
-                return JSON.stringify(resp);
-            }
+            const resp = googleResponseBody(obj as Record<string, unknown>);
+            if (resp !== obj) return JSON.stringify(resp);
         }
     } catch { /* not JSON */ }
     return json;
@@ -170,14 +176,13 @@ export function wrapV1SseFrame(frame: string): string {
 }
 
 // Inbound stream transform: unwrap each upstream v1internal frame (SSE) or the
-// whole JSON body. Mode is decided by the first non-whitespace byte (`{` → one
-// JSON document, otherwise SSE framed by blank lines), mirroring the google
-// adapter's own heuristic. Pass-through when nothing is enveloped.
+// whole JSON body. Pass native arrays through incrementally: each element
+// carries its own envelope, which the Google chunk reader opens separately.
 export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     let buf = "";
-    let mode: "unknown" | "sse" | "json" = "unknown";
+    let mode: "unknown" | "sse" | "json" | "array" = "unknown";
     const flushSse = (controller: TransformStreamDefaultController<Uint8Array>) => {
         let idx: number;
         while ((idx = buf.indexOf("\n\n")) >= 0) {
@@ -189,13 +194,18 @@ export function v1UnwrapStream(stream: ReadableStream<Uint8Array>): ReadableStre
     return stream.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, controller) {
             buf += decoder.decode(chunk, { stream: true });
+            if (mode === "unknown") {
+                const lead = buf.trimStart()[0];
+                if (lead) mode = lead === "[" ? "array" : lead === "{" ? "json" : "sse";
+            }
+            if (mode === "array") {
+                controller.enqueue(encoder.encode(buf));
+                buf = "";
+                return;
+            }
             // #3331: CRLF-emitting upstreams would otherwise never produce a
             // `\n\n` boundary and every frame would hang in the buffer.
             buf = normalizeSseLineEndings(buf);
-            if (mode === "unknown") {
-                const lead = buf.replace(/^[\uFEFF\s]+/, "");
-                if (lead.length > 0) mode = lead.startsWith("{") ? "json" : "sse";
-            }
             if (mode === "sse") flushSse(controller);
         },
         flush(controller) {

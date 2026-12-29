@@ -3,23 +3,26 @@ import type { GooglePart } from "acp-kernel/wire";
 import type { Session } from "./session.js";
 import { effectiveAbsorbConfig, isProxyToolFor } from "./absorb.js";
 import { executeProxyToolAsync } from "./loop/core.js";
+import { guardGoogleJson, GOOGLE_TURN_STOP_NOTICE, hasGoogleOutput } from "./loop/adapter-google.js";
 import { drainPendingRetrievals } from "./store.js";
 import { runJsonRewriteAsync, type JsonToolCall, type RewriteCtx } from "./stream.js";
 import { containsBiliInternalText, containsMarkerLineText, containsRenderTagText, containsToolCallEmissionText, stripAcpTags } from "./loop/tag-echo-filter.js";
 
-export async function rewriteGoogleJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal): Promise<unknown> {
-    return runJsonRewriteAsync(rewriteGoogleJsonSteps(body, ctx), async (call) => (await executeProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, undefined, signal)).text);
+export async function rewriteGoogleJsonResponseAsync(body: unknown, ctx: RewriteCtx, signal?: AbortSignal, onBleed?: () => void): Promise<unknown> {
+    const clipped = guardGoogleJson(body);
+    if (clipped.size) onBleed?.();
+    return runJsonRewriteAsync(rewriteGoogleJsonSteps(body, ctx, clipped.has(0)), async (call) => (await executeProxyToolAsync(call.name, call.args as Record<string, unknown>, ctx, call.id, undefined, signal)).text);
 }
 
-function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<JsonToolCall, unknown, string> {
+function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx, bled: boolean): Generator<JsonToolCall, unknown, string> {
     if (!body || typeof body !== "object") return body;
     const b = body as {
-        candidates?: Array<{ content?: { role?: string; parts?: GooglePart[] }; finishReason?: string }>;
+        candidates?: Array<{ index?: number; content?: { role?: string; parts?: GooglePart[] }; finishReason?: string }>;
     };
-    const candidate = b.candidates?.[0];
+    const candidate = b.candidates?.find((c, i) => (c?.index ?? i) === 0);
     const content = candidate?.content;
-    const parts = content?.parts;
-    if (!candidate || !content || !Array.isArray(parts)) return body;
+    if (!candidate || !content || !Array.isArray(content.parts)) return body;
+    const parts = content.parts;
     let converted = false;
     let sawReal = false;
     let promotedSignature = "";
@@ -64,7 +67,10 @@ function* rewriteGoogleJsonSteps(body: unknown, ctx: RewriteCtx): Generator<Json
     for (const injection of drainPendingRetrievals(ctx.session)) {
         if (typeof injection.text === "string") noteParts.push(injection.text);
     }
-    if (!converted) return body;
+    if (!converted) {
+        if (bled && !parts.some(hasGoogleOutput)) parts.push({ text: GOOGLE_TURN_STOP_NOTICE });
+        return body;
+    }
     // Gemini attaches thoughtSignature only to the first functionCall part in a
     // parallel-call turn; if a stripped proxy call carried it, promote it onto
     // the first surviving real functionCall part so client replay stays signed.

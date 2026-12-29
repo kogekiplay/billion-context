@@ -1,4 +1,5 @@
 import http from "node:http";
+import { encodeGoogleContents } from "../loop/adapter-google.js";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
@@ -500,9 +501,9 @@ export async function prepareGoogle(
         // system is assembled below, so the recorded system row is the
         // lane's OUTBOUND system.
         const laneCoreForRecord = egressMessages;
-        const encoded = replay?.encode(egressMessages, turn.state, rows => ({ contents: coreToGoogle(rows, { model }) }));
+        const encoded = replay?.encode(egressMessages, turn.state, rows => ({ contents: encodeGoogleContents(rows, model) }));
         const outbound = encoded?.messages ?? egressMessages;
-        rebuiltContents = encoded?.body.contents ?? coreToGoogle(outbound, { model });
+        rebuiltContents = encoded?.body.contents ?? encodeGoogleContents(outbound, model);
         signedReplay = replay;
 
         // ONLY the static compress prompt joins the client's system text — the
@@ -558,7 +559,7 @@ export async function prepareGoogle(
                 const served = recordAuthorityTurn(st, sessionId, auth, googleOutboundSystem ?? googleClientSystem, log, egressBlockLedgerFor(session), armed, envDebug?.cmd === "create");
                 if (served !== null) {
                     signedReplay = undefined;
-                    rebuiltContents = coreToGoogle(served, { model });
+                    rebuiltContents = encodeGoogleContents(served, model);
                 }
             }
         }
@@ -697,9 +698,9 @@ export function prepareGoogleCountTokens(
         const { replay, skip } = nativeReplayFor(parsed, model, preview, msgs, log, cloudCode);
         const turn = core.processTurn({ messages: replay?.base ?? msgs, state: preview.state, config: ccrLoopConfig(preview, config), tokenCount: usageGradeInputBaseline(preview), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(preview) });
         const stripped = stripKernelSummaries(turn.messages, turn.state);
-        const encoded = replay?.encode(stripped, turn.state, rows => ({ contents: coreToGoogle(rows, { model }) }));
+        const encoded = replay?.encode(stripped, turn.state, rows => ({ contents: encodeGoogleContents(rows, model) }));
         const outbound = encoded?.messages ?? stripped;
-        const rebuilt: GoogleRequestBody = { ...parsed, contents: encoded?.body.contents ?? coreToGoogle(outbound, { model }) };
+        const rebuilt: GoogleRequestBody = { ...parsed, contents: encoded?.body.contents ?? encodeGoogleContents(outbound, model) };
         if (skip) logSkippedGoogleReplay(skip, parsed.contents, rebuilt.contents, log);
         log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${outbound.length} msgs`);
         return {

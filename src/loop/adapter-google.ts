@@ -1,11 +1,12 @@
 import type { CoreMessage } from "acp-kernel";
 import { coreToGoogle } from "acp-kernel/wire";
-import type { GooglePart } from "acp-kernel/wire";
+import type { BiliMessage, GooglePart } from "acp-kernel/wire";
 import { buildVisibilityMarker } from "./core.js";
 import { ACP_NAME_ALT, composeStreamFilters, createBiliArtifactFilter, createMarkerLineFilter, createTagEchoFilter } from "./tag-echo-filter.js";
 import { degenerateTurnWarning } from "../degenerate-turn.js";
 import { log as loggerLog } from "../logger.js";
 import { createSseFramer, sseEventData } from "../sse-util.js";
+import { googleResponseBody } from "../v1internal.js";
 
 import type {
     CompressLoopAdapter,
@@ -262,24 +263,7 @@ async function* iterGoogleChunks(stream: ReadableStream<Uint8Array>): AsyncGener
     }
 }
 
-// ─── #7416: hallucinated turn-bleed circuit breaker ────────────────────────
-// Long Google sessions condition the model on the per-message render tags, so
-// it occasionally misses its native turn stop and emits plain-text "\nuser\n"
-// followed by a second synthetic render tag and a hallucinated user-turn
-// envelope, then continues into a hallucinated next assistant turn that emits
-// real functionCall parts in the same response. The tag-echo filter strips the
-// echoed tags but cannot see the turn boundary: the fake user prose and the
-// post-bleed calls would both pass through, and the loop would execute the
-// calls as unauthorized tool calls. This breaker watches the VISIBLE text
-// channel only (part.thought !== true, unsigned parts — the same channel the
-// tag-echo filter owns; signed text is signature-bound per KDD #10 and is
-// never truncated, only fence-synced). Outside fenced code blocks, a "user"
-// line followed by a render tag or a client user-turn envelope ends the
-// assistant turn: everything from the "\n" before "user" on is dropped, the
-// stream is cancelled early, and the round settles with finishReason STOP.
-// Tool-call arguments are never touched here (#1039): only prose is cut, and
-// only calls buffered AFTER the bleed are suppressed — a genuine call from
-// the real turn, buffered before the bleed, still settles normally.
+// #7416: a standalone role line needs a strict turn opener outside code fences.
 const BLEED_ACP_FOLLOWER = new RegExp("^\\x3c" + ACP_NAME_ALT + "(?=[\\s/>=])");
 const BLEED_ENVELOPE_FOLLOWER = new RegExp("^\\x3c(?:USER_REQUEST|ADDITIONAL_METADATA|SYSTEM_MESSAGE)(?=[\\s>])", "i");
 const BLEED_SENTENCE_FOLLOWER = new RegExp("^The following is a \\x3cSYSTEM_MESSAGE\\x3e", "i");
@@ -331,12 +315,6 @@ function bleedFenceDelimiter(line: string, st: TurnBleedFence): TurnBleedFence |
     return { inFence: true, char: ch, len: run.length };
 }
 
-/** Whether an incomplete line could still grow into the "user" line
- *  (a strict prefix of it, or the full word plus trailing spaces/tabs). */
-function bleedCouldBeUserLine(s: string): boolean {
-    return /^(?:[Uu]|[Uu][Ss]|[Uu][Ss][Ee]|[Uu][Ss][Ee][Rr][ \t]*)$/.test(s);
-}
-
 /** Whether an incomplete line could still grow into a fence delimiter:
  *  a fence run is already there (its verdict needs the completed line), or
  *  only spaces plus at most two fence chars have arrived so far. */
@@ -351,115 +329,359 @@ function bleedCouldBeFenceLine(s: string, inFence: boolean): boolean {
     return /^ {0,3}[`~]{0,2}$/.test(s);
 }
 
-interface TurnBleedScan {
-    /** Index of the "\n" before the "user" line (0 when the bleed starts the
-     *  buffer), once a follower proves the bleed. */
-    cutAt: number | null;
-    /** Index from which bytes must be held: the undecided tail. */
-    holdFrom: number;
-    /** Fence state at holdFrom. */
-    stateAtHold: TurnBleedFence;
+const BLEED_ROLES = ["user", "ユーザー", "用户", "用戶"];
+
+function bleedRoleLine(line: string, partial: boolean): boolean {
+    if (!/^[uUユ用]/.test(line)) return false;
+    const name = line.toLowerCase();
+    return BLEED_ROLES.some(role => (partial && role.startsWith(name))
+        || (name.startsWith(role) && /^[ \t]*\r?$/.test(line.slice(role.length))));
 }
 
-function scanTurnBleed(buf: string, start: TurnBleedFence): TurnBleedScan {
-    let st: TurnBleedFence = { ...start };
-    let pos = 0;
-    for (;;) {
-        const nl = buf.indexOf("\n", pos);
-        if (nl === -1) {
-            const tail = buf.slice(pos);
-            const mustHold = bleedCouldBeUserLine(tail) || bleedCouldBeFenceLine(tail, st.inFence);
-            return { cutAt: null, holdFrom: mustHold ? pos : buf.length, stateAtHold: st };
-        }
-        const rawLine = buf.slice(pos, nl);
-        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-        const lineState: TurnBleedFence = { ...st };
-        const next = bleedFenceDelimiter(line, st);
-        if (next !== null) {
-            st = next;
-            pos = nl + 1;
-            continue;
-        }
-        if (!st.inFence && line.replace(/[ \t]+$/, "").toLowerCase() === "user") {
-            let cut = pos === 0 ? 0 : pos - 1;
-            if (cut > 0 && buf[cut - 1] === "\r") cut -= 1;
-            const after = buf.slice(nl + 1).replace(/^[ \t\r\n]*/, "");
-            const status = bleedFollowerStatus(after);
-            if (status === "match") return { cutAt: cut, holdFrom: buf.length, stateAtHold: st };
-            if (status === "ambiguous") return { cutAt: null, holdFrom: cut, stateAtHold: lineState };
-        }
-        pos = nl + 1;
-    }
+interface GoogleTurnBoundary {
+    part: GooglePart;
+    offset: number;
+    confirmed: boolean;
 }
 
-interface TurnBleedFeed {
-    /** Decided-safe prefix: push it through the tag-echo filter. */
-    emit: string;
-    bled: boolean;
-}
-
-/** Streaming turn-bleed breaker over the visible text channel. feed() holds
- *  back only the undecided tail — a line that could still become "user", a
- *  fence delimiter still forming, or a "user" line whose follower has not
- *  arrived yet — so a bleed split across SSE chunk boundaries is still cut
- *  whole, and ordinary prose streams with no added delay. flush() releases
- *  the held tail at stream end, when no follower can still arrive; once the
- *  bleed is proven, feed() keeps returning empty and flush() discards the
- *  held tail. */
-function createTurnBleedBreaker(): {
-    feed(text: string): TurnBleedFeed;
-    flush(): string;
-    fenceSync(text: string): void;
-} {
-    let buf = "";
+// Scan visible prose before tag stripping. Keep the ORIGINAL part on which a
+// potential role starts, even when later parts supply the confirming opener.
+// null means mid-line (a part boundary cannot create a new line).
+export function createGoogleTurnScanner(): (parts: GooglePart[]) => GoogleTurnBoundary | undefined {
     let fence: TurnBleedFence = { inFence: false, char: "", len: 0 };
-    let bled = false;
-    return {
-        feed(text: string): TurnBleedFeed {
-            if (bled) return { emit: "", bled: true };
-            buf += text;
-            const scan = scanTurnBleed(buf, fence);
-            if (scan.cutAt !== null) {
-                bled = true;
-                const emit = buf.slice(0, scan.cutAt);
-                buf = "";
-                return { emit, bled: true };
-            }
-            const emit = buf.slice(0, scan.holdFrom);
-            buf = buf.slice(scan.holdFrom);
-            fence = scan.stateAtHold;
-            return { emit, bled: false };
-        },
-        flush(): string {
-            if (bled) {
-                buf = "";
-                return "";
-            }
-            const out = buf;
-            buf = "";
-            return out;
-        },
-        // Signature-bound text rides verbatim (KDD #10), so it cannot pass
-        // through feed() — but its fence lines still move the stream's fence
-        // state. Best-effort sync over its complete lines only; a fence line
-        // split across the signed/unsigned boundary is a known blind spot
-        // (it can only misjudge a later bleed, never truncate real text on
-        // its own — the cut still needs a proven follower).
-        fenceSync(text: string): void {
-            let st: TurnBleedFence = { ...fence };
+    let tail: string | null = "";
+    let boundary: GoogleTurnBoundary | undefined;
+    return (parts) => {
+        for (const part of parts) {
+            if (!part || part.thought === true || part.functionCall || typeof part.text !== "string" || !part.text) continue;
+            const prior = tail ?? "";
+            const buf = prior + part.text;
             let pos = 0;
+            if (tail === null) {
+                pos = buf.indexOf("\n") + 1;
+                if (pos === 0) continue;
+            }
             for (;;) {
-                const nl = text.indexOf("\n", pos);
-                if (nl === -1) break;
-                const rawLine = text.slice(pos, nl);
-                const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-                const next = bleedFenceDelimiter(line, st);
-                if (next !== null) st = next;
+                const nl = buf.indexOf("\n", pos);
+                const line = nl < 0 ? buf.slice(pos) : buf.slice(pos, nl);
+                if (!fence.inFence && bleedRoleLine(line, nl < 0)) {
+                    const status = nl < 0 ? "ambiguous" : bleedFollowerStatus(buf.slice(nl + 1).replace(/^[ \t\r\n]*/, ""));
+                    if (status !== "no") {
+                        if (!boundary || pos >= prior.length) {
+                            let offset = pos - prior.length;
+                            if (nl >= 0 && offset > 0) {
+                                offset -= part.text[offset - 2] === "\r" ? 2 : 1;
+                            }
+                            boundary = { part, offset, confirmed: false };
+                        }
+                        if (status === "match") return { ...boundary, confirmed: true };
+                        tail = buf.slice(pos);
+                        break;
+                    }
+                }
+                boundary = undefined;
+                if (nl < 0) {
+                    tail = bleedCouldBeFenceLine(line, fence.inFence) ? line : null;
+                    break;
+                }
+                fence = bleedFenceDelimiter(line, fence) ?? fence;
                 pos = nl + 1;
             }
-            fence = st;
+        }
+        return boundary;
+    };
+}
+
+// KDD #10: discard a contaminated signed part as a unit. Only an unsigned
+// part may contribute a prefix from inside the part itself.
+export function googleTurnPrefix(parts: GooglePart[], { part, offset }: GoogleTurnBoundary): GooglePart[] {
+    const safe = parts.slice(0, parts.indexOf(part));
+    if (offset > 0 && !part.thoughtSignature && typeof part.text === "string") {
+        const text = part.text.slice(0, offset);
+        if (text.trim()) safe.push({ ...part, text });
+    }
+    return safe;
+}
+
+// Only undo the exact render-refs.ts prefix, and only when the remainder
+// agrees byte-for-byte with the raw parts of this very same visible row.
+const GOOGLE_RENDER_PREFIX = /^\x3cacp tokens="(?:\d+|\d+(?:\.\d)?K)" type="text"(?: time="\d{4}-\d\d-\d\d \d\d:\d\d:\d\d")?\x3em\d{5,}\x3c\/acp\x3e\n/;
+
+function googleModelTurn(rows: BiliMessage[]): BiliMessage[] {
+    const prose: GooglePart[] = [];
+    let canClip = true;
+    for (const [i, row] of rows.entries()) {
+        if (row.contentType === "reasoning") continue;
+        const raw = row.rawGoogleParts as GooglePart[] | undefined;
+        if (row.contentType !== "text" || row.imagePart || !Array.isArray(raw) || !raw.length
+            || raw.some(p => !p || typeof p !== "object")) {
+            canClip = false;
+            continue;
+        }
+        const textParts = raw.filter(p => typeof p.text === "string" && !p.thought);
+        const original = textParts.map(p => p.text).join("\n");
+        const text = row.text ?? "";
+        if (text !== original) {
+            const prefix = GOOGLE_RENDER_PREFIX.exec(text);
+            if (!prefix || text.slice(prefix[0].length) !== original) {
+                canClip = false;
+                continue;
+            }
+            if (textParts.some(p => p.thoughtSignature)) rows[i] = { ...row, text: original };
+        }
+        // Do not sever a call/result pair, a standalone signature anchor or
+        // an opaque sidecar. Still restore signed prose on mixed turns.
+        if (raw.length !== textParts.length || raw.some(p => Object.keys(p).some(k =>
+            k !== "text" && k !== "thought" && k !== "thoughtSignature"))) canClip = false;
+        if (canClip) prose.push(...textParts);
+    }
+    if (!canClip || !prose.length) return rows;
+    const boundary = createGoogleTurnScanner()(prose);
+    if (!boundary?.confirmed) return rows;
+    const kept: BiliMessage[] = [];
+    let cut = false;
+    for (const row of rows) {
+        if (row.contentType === "reasoning") {
+            kept.push(row);
+            continue;
+        }
+        if (cut) continue;
+        const raw = row.rawGoogleParts as GooglePart[];
+        if (!raw.includes(boundary.part)) {
+            kept.push(row);
+            continue;
+        }
+        cut = true;
+        const safe = googleTurnPrefix(raw, boundary);
+        if (safe.length) kept.push({ ...row, text: safe.map(p => p.text).join("\n"), rawGoogleParts: safe });
+    }
+    return kept;
+}
+
+// Mirror the codec's model runs on a temporary view only. Never reach into
+// session history: a folded row is absent from this array by construction.
+export function encodeGoogleContents(messages: BiliMessage[], model?: string) {
+    const outbound: BiliMessage[] = [];
+    let i = 0;
+    while (i < messages.length) {
+        if (messages[i].role !== "assistant") {
+            outbound.push(messages[i++]);
+            continue;
+        }
+        const start = i;
+        while (messages[i]?.role === "assistant") i++;
+        outbound.push(...googleModelTurn(messages.slice(start, i)));
+    }
+    return coreToGoogle(outbound, { model });
+}
+
+export const GOOGLE_TURN_STOP_NOTICE = "Response stopped because an unexpected turn boundary was detected.";
+
+export function hasGoogleOutput(part: GooglePart): boolean {
+    return !!part && part.thought !== true && ((typeof part.text === "string" && !!part.text.trim()) || !!part.functionCall
+        || !!part.inlineData || !!part.fileData || !!part.executableCode || !!part.codeExecutionResult);
+}
+
+interface GoogleCandidate {
+    index?: number;
+    content?: { parts?: GooglePart[] };
+    finishReason?: string;
+}
+
+export interface GoogleTurnFrame {
+    outer: Record<string, unknown>;
+    parsed: Record<string, unknown>;
+    raw: string;
+    changed: boolean;
+    clipped?: Set<number>;
+}
+
+interface CandidateTurn {
+    scan: ReturnType<typeof createGoogleTurnScanner>;
+    start?: GoogleTurnFrame;
+    boundary?: GoogleTurnBoundary;
+    hasOutput: boolean;
+    stopped: boolean;
+    finished: boolean;
+}
+
+export function googleCandidateCount(body: unknown): number {
+    const count = (body as { generationConfig?: { candidateCount?: number } } | undefined)?.generationConfig?.candidateCount;
+    return count && Number.isInteger(count) && count > 0 ? count : 1;
+}
+
+// A single decision point for SSE, native arrays and JSON. Keep the original
+// frame until every candidate in it is decided. Once a role is confirmed,
+// remove only that candidate's suffix, including intervening non-text parts.
+export function createGoogleTurnGuard(candidateCount = 1) {
+    const turns = new Map<number, CandidateTurn>();
+    const held: GoogleTurnFrame[] = [];
+    const clipped = new Set<number>();
+    function drain(): GoogleTurnFrame[] {
+        const ready: GoogleTurnFrame[] = [];
+        let consumed = 0;
+        for (const frame of held) {
+            const candidates = frame.parsed?.candidates as GoogleCandidate[] | undefined;
+            if (Array.isArray(candidates)) {
+                const turnAt = (c: GoogleCandidate, i: number) => turns.get(c?.index ?? i)!;
+                if (candidates.some((c, i) => {
+                    const turn = turnAt(c, i);
+                    return turn.start === frame && !turn.boundary?.confirmed;
+                })) break;
+                let keep: GoogleCandidate[] | undefined;
+                for (const [i, candidate] of candidates.entries()) {
+                    const turn = turnAt(candidate, i);
+                    if (turn.stopped) {
+                        keep ??= candidates.slice(0, i);
+                        frame.changed = true;
+                        continue;
+                    }
+                    const content = candidate?.content;
+                    if (content && Array.isArray(content.parts)) {
+                        if (turn.start === frame && turn.boundary?.confirmed) {
+                            content.parts = googleTurnPrefix(content.parts, turn.boundary);
+                            candidate.finishReason = "STOP";
+                            frame.changed = true;
+                            (frame.clipped ??= new Set()).add(candidate.index ?? i);
+                            turn.stopped = true;
+                            turn.start = turn.boundary = undefined;
+                        }
+                    }
+                    // A candidate without an explicit index was identified
+                    // by its position. Preserve that index after a removal.
+                    if (keep) keep.push(candidate && candidate.index === undefined ? { ...candidate, index: i } : candidate);
+                }
+                if (keep) frame.parsed.candidates = keep;
+                if (keep?.length === 0 && !frame.parsed.usageMetadata) {
+                    consumed++;
+                    continue;
+                }
+            }
+            ready.push(frame);
+            consumed++;
+        }
+        held.splice(0, consumed);
+        return ready;
+    }
+    return {
+        push(outer: Record<string, unknown>, raw = ""): GoogleTurnFrame[] {
+            const parsed = googleResponseBody(outer);
+            const frame = { outer, parsed, raw, changed: false };
+            held.push(frame);
+            const candidates = parsed?.candidates as GoogleCandidate[] | undefined;
+            if (Array.isArray(candidates)) {
+                for (const [i, candidate] of candidates.entries()) {
+                    const index = candidate?.index ?? i;
+                    let turn = turns.get(index);
+                    if (!turn) {
+                        turn = { scan: createGoogleTurnScanner(), hasOutput: false, stopped: false, finished: false };
+                        turns.set(index, turn);
+                    }
+                    if (turn.stopped || turn.boundary?.confirmed) continue;
+                    const parts = candidate?.content?.parts;
+                    const boundary = turn.scan(Array.isArray(parts) ? parts : []);
+                    turn.finished = !!candidate?.finishReason;
+                    if (!boundary || (turn.finished && !boundary.confirmed)) {
+                        turn.start = turn.boundary = undefined;
+                        continue;
+                    }
+                    if (turn.boundary?.part !== boundary.part) turn.start = frame;
+                    turn.boundary = boundary;
+                    if (boundary.confirmed) {
+                        clipped.add(index);
+                        // The confirming frame might be discarded in full.
+                        if (turns.size === 1 && candidates.length === 1 && turn.start && turn.start !== frame && parsed.usageMetadata) {
+                            turn.start.parsed.usageMetadata = parsed.usageMetadata;
+                            delete parsed.usageMetadata;
+                        }
+                    }
+                }
+            }
+            return drain();
+        },
+        flush(): GoogleTurnFrame[] {
+            for (const turn of turns.values()) {
+                if (!turn.boundary?.confirmed) turn.start = undefined;
+            }
+            return drain();
+        },
+        // Count what survived tag filtering. A stripped echo preceding a
+        // quarantined signed part still needs a visible stop notice.
+        recordOutput(frame: GoogleTurnFrame, clean = frame.parsed): boolean {
+            const candidates = clean?.candidates as GoogleCandidate[] | undefined;
+            if (!Array.isArray(candidates)) return false;
+            let primaryNotice = false;
+            for (const [i, candidate] of candidates.entries()) {
+                const parts = candidate?.content?.parts;
+                if (!Array.isArray(parts)) continue;
+                const index = candidate.index ?? i;
+                const turn = turns.get(index)!;
+                turn.hasOutput ||= parts.some(hasGoogleOutput);
+                if (!turn.hasOutput && frame.clipped?.has(index)) {
+                    parts.push({ text: GOOGLE_TURN_STOP_NOTICE });
+                    if (index === 0) primaryNotice = true;
+                }
+            }
+            return primaryNotice;
+        },
+        clipped,
+        get complete() {
+            return clipped.size > 0 && turns.size >= candidateCount && turns.has(0)
+                && Array.from(turns.values()).every(turn => turn.stopped || turn.finished);
         },
     };
+}
+
+// JSON tools, witnesses and handoff all inspect this same parsed object.
+export function guardGoogleJson(body: unknown, strip?: (frame: Record<string, unknown>) => void): ReadonlySet<number> {
+    const guard = createGoogleTurnGuard();
+    if (!body || typeof body !== "object") return guard.clipped;
+    const frames = Array.isArray(body) ? body : [body];
+    let write = 0;
+    const emit = (frame: GoogleTurnFrame) => {
+        strip?.(frame.parsed);
+        guard.recordOutput(frame);
+        frames[write++] = frame.outer;
+    };
+    for (const outer of frames) guard.push(outer).forEach(emit);
+    guard.flush().forEach(emit);
+    frames.length = write;
+    return guard.clipped;
+}
+
+// Handoff stores one model reply. Native array elements are deltas, and
+// candidate zero can be anywhere in each element's candidates array.
+export function googleHandoffJson(frames: Record<string, unknown>[]): Record<string, unknown> {
+    if (frames.some(frame => frame?.error)) return { error: true };
+    const parts = frames.flatMap(frame => {
+        const candidates = frame?.candidates as GoogleCandidate[] | undefined;
+        if (!Array.isArray(candidates)) return [];
+        return candidates.find((c, i) => (c?.index ?? i) === 0)?.content?.parts ?? [];
+    });
+    return { candidates: [{ content: { role: "model", parts } }] };
+}
+
+async function* guardedGoogleChunks(stream: ReadableStream<Uint8Array>, candidateCount?: number): AsyncGenerator<GoogleTurnFrame> {
+    const guard = createGoogleTurnGuard(candidateCount);
+    for await (const { frame, json } of iterGoogleChunks(stream)) {
+        let outer: Record<string, unknown>;
+        try {
+            outer = JSON.parse(json) as Record<string, unknown>;
+        } catch {
+            continue;
+        }
+        if (!outer || typeof outer !== "object") continue;
+        for (const ready of guard.push(outer, frame)) {
+            guard.recordOutput(ready);
+            yield ready;
+        }
+        if (guard.complete) break;
+    }
+    for (const ready of guard.flush()) {
+        guard.recordOutput(ready);
+        yield ready;
+    }
+    if (guard.complete) void stream.cancel().catch(() => {});
 }
 
 export function createGoogleAdapter(
@@ -496,7 +718,7 @@ export function createGoogleAdapter(
 
     return {
         buildRequest(coreMessages, systemPrompt, body) {
-            const contents = coreToGoogle(coreMessages, { model: modelVersion });
+            const contents = encodeGoogleContents(coreMessages, modelVersion);
             if (notes && notes.length > 0) {
                 for (const text of notes) contents.push({ role: "user", parts: [{ text }] });
             }
@@ -516,7 +738,7 @@ export function createGoogleAdapter(
 
         async *parseStream(upstream, _round) {
             const pending = new Map<number, FunctionCallBuffer>();
-            const rawCallChunks: { json: string; parsed: Record<string, unknown>; callIndexes: number[] }[] = [];
+            const pendingFrames: { raw: Buffer; parsed: Record<string, unknown>; callIndexes: number[] }[] = [];
             // #206/#717: strip model-imitated render tags and forged ACP
             // confirmation markers from prose parts; filters may hold back a
             // short tail, flushed on finish (and at stream end).
@@ -553,24 +775,12 @@ export function createGoogleAdapter(
                 }),
             );
             const tagFilter = makeFilter();
+            let sawOutput = false;
             const flushFilter = function* (): Generator<ParsedStreamEvent> {
                 const tail = tagFilter.flush();
                 if (tail.length > 0) {
+                    sawOutput ||= tail.trim().length > 0;
                     yield { kind: "text", delta: tail, raw: buildChunk([{ text: tail }]) } as ParsedStreamEvent;
-                }
-            };
-            // #7416: the turn-bleed breaker watches the visible text channel
-            // ahead of the tag-echo filter (it needs the raw follower bytes
-            // the filter strips). turnBled ends the round once proven.
-            const bleed = createTurnBleedBreaker();
-            let turnBled = false;
-            const flushBleed = function* (): Generator<ParsedStreamEvent> {
-                const tail = bleed.flush();
-                if (tail.length > 0) {
-                    const clean = tagFilter.push(tail);
-                    if (clean.length > 0) {
-                        yield { kind: "text", delta: clean, raw: buildChunk([{ text: clean }]) } as ParsedStreamEvent;
-                    }
                 }
             };
             let callIndex = 0;
@@ -640,17 +850,23 @@ export function createGoogleAdapter(
                     && (typeof p.text !== "string" || p.text.length > 0 || p.thought === true
                         || (typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0)));
             };
-            // #3158: parts whose only payload is a thoughtSignature — no text,
-            // no functionCall. They model no structured event and were silently
-            // dropped from the client's stream; the loop also records them so a
-            // proxy-tool rebuild carries them back on the re-request.
-            const standaloneSigParts = (obj: Record<string, unknown>): Array<GooglePart & { thoughtSignature: string }> => {
-                const cands = obj.candidates as Array<Record<string, unknown>> | undefined;
-                const ps = (cands?.[0]?.content as { parts?: GooglePart[] } | undefined)?.parts;
-                if (!Array.isArray(ps)) return [];
-                return ps.filter((p): p is GooglePart & { thoughtSignature: string } => !!p && typeof p === "object" && p.functionCall === undefined
-                    && (typeof p.text !== "string" || p.text.length === 0)
-                    && typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0);
+            const replayPendingFrames = function* (
+                realIndexes: Set<number>,
+                promoteSig?: { callIndex: number; signature: string },
+            ): Generator<ParsedStreamEvent> {
+                for (const { raw, parsed, callIndexes } of pendingFrames) {
+                    const filtered = filterRealCallChunk(parsed, realIndexes, callIndexes, promoteSig);
+                    if (filtered === "keep") {
+                        yield { kind: "meta", chunk: raw };
+                    } else if (filtered !== null) {
+                        yield { kind: "meta", chunk: sseFrame(filtered) };
+                    } else {
+                        // #1881: retain cleaned siblings of stripped calls.
+                        const parts = nonCallPartsOf(parsed);
+                        if (parts.length) yield { kind: "meta", chunk: sseFrame(cloneChunk(parsed, { parts, dropFinishReason: true })) };
+                    }
+                }
+                pendingFrames.length = 0;
             };
             // Decide proxy-vs-real from the buffered calls and emit events: real
             // calls → raw part replay (verbatim parts, original signatures/ids)
@@ -667,13 +883,7 @@ export function createGoogleAdapter(
                 sawRealToolCall = realIndexes.size > 0;
                 if (!sawRealToolCall) {
                     yield* flushPendingAsStructured();
-                    for (const { parsed } of rawCallChunks) {
-                        const parts = nonCallPartsOf(parsed);
-                        if (parts.length > 0) yield { kind: "meta", chunk: sseFrame(cloneChunk(parsed, { parts, dropFinishReason: true })) } as ParsedStreamEvent;
-                        for (const sp of standaloneSigParts(parsed)) {
-                            yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
-                        }
-                    }
+                    yield* replayPendingFrames(realIndexes);
                     return;
                 }
                 // Gemini attaches thoughtSignature only to the FIRST functionCall
@@ -711,25 +921,7 @@ export function createGoogleAdapter(
                         } as ParsedStreamEvent;
                     }
                 }
-                for (const { json, parsed, callIndexes } of rawCallChunks) {
-                    const filtered = filterRealCallChunk(parsed, realIndexes, callIndexes, promoteSig);
-                    if (filtered === "keep") {
-                        yield { kind: "meta", chunk: Buffer.from(`data: ${json.replace(/\r\n|\r|\n/g, "\ndata: ")}\n\n`, "utf8") } as ParsedStreamEvent;
-                    } else if (filtered !== null) {
-                        yield { kind: "meta", chunk: sseFrame(filtered) } as ParsedStreamEvent;
-                    } else {
-                        // #1881: proxy-only chunk — its frame is dropped, but
-                        // its withheld prose still has to reach the client.
-                        const parts = nonCallPartsOf(parsed);
-                        if (parts.length > 0) yield { kind: "meta", chunk: sseFrame(cloneChunk(parsed, { parts, dropFinishReason: true })) } as ParsedStreamEvent;
-                    }
-                    // #3158: every classification above keeps this chunk's
-                    // standalone signature parts on the wire; record them once
-                    // so a proxy-tool rebuild carries them back too.
-                    for (const sp of standaloneSigParts(parsed)) {
-                        yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
-                    }
-                }
+                yield* replayPendingFrames(realIndexes, promoteSig);
                 for (const [idx, tc] of pending) {
                     if (!realIndexes.has(idx) && tc.name.length > 0) {
                         toolCallsEmitted++;
@@ -745,28 +937,143 @@ export function createGoogleAdapter(
                 pending.clear();
             };
 
-            for await (const { frame, json } of iterGoogleChunks(upstream)) {
-                let parsed: Record<string, unknown>;
-                try {
-                    parsed = JSON.parse(json) as Record<string, unknown>;
-                } catch {
-                    continue;
+            interface CandidateFrame {
+                parsed: Record<string, unknown>;
+                rawBuf: Buffer;
+                parts: GooglePart[];
+                finishReason?: string;
+            }
+            const emitFrame = function* ({ parsed, rawBuf, parts, finishReason }: CandidateFrame, clipped = false): Generator<ParsedStreamEvent> {
+                const callIndexes: number[] = [];
+                // Whether THIS chunk carries a functionCall part anywhere, not
+                // only before the part being forwarded: a chunk that will be
+                // replayed whole at settle must not also hand the client its
+                // text or reasoning now, and its sibling call parts must not
+                // ride along in an edited copy (a proxy call would leak there
+                // even when settle drops the chunk).
+                const hasCallPart = parts.some((p) => p && typeof p === "object" && p.functionCall !== undefined);
+                const partEvents: Array<Extract<ParsedStreamEvent, { kind: "text" | "reasoning" | "standalone_signature" }>> = [];
+                // #1881: cleaned copies of the prose parts this chunk carried.
+                // When a call chunk's sibling prose was filtered, the settle-time
+                // replay must carry the CLEANED bytes (the stored entry is
+                // rebuilt from this), and the filtered part is NOT forwarded
+                // ahead of settle (no double-send, no original-bytes leak).
+                let editedParts: GooglePart[] | null = clipped ? parts : null;
+                for (let i = 0; i < parts.length; i++) {
+                    const part = parts[i];
+                    if (!part || typeof part !== "object") continue;
+                    const fc = part.functionCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
+                    if (fc) {
+                        const idx = callIndex++;
+                        callIndexes.push(idx);
+                        pending.set(idx, {
+                            index: idx,
+                            id: typeof fc.id === "string" ? fc.id : "",
+                            name: typeof fc.name === "string" ? fc.name : "",
+                            args: typeof fc.args === "string" ? fc.args : JSON.stringify(fc.args ?? {}),
+                            signature: typeof part.thoughtSignature === "string" ? part.thoughtSignature : "",
+                        });
+                        continue;
+                    }
+                    const signature = typeof part.thoughtSignature === "string" ? part.thoughtSignature : "";
+                    if (typeof part.text !== "string" || part.text.length === 0) {
+                        // #3158: keep the signature at its original position on
+                        // re-request, even if its frame awaits call settlement.
+                        if (signature) partEvents.push({ kind: "standalone_signature", signature });
+                        continue;
+                    }
+                    if (part.thought === true) {
+                        sawReasoning = true;
+                        // #1960: thought parts replay VERBATIM — never filtered
+                        // (thoughtSignature is verified byte-for-byte; see the
+                        // makeFilter note above).
+                        partEvents.push({
+                            kind: "reasoning",
+                            delta: part.text,
+                            rawHandled: true,
+                            ...(signature ? { signature, blockEnd: true } : {}),
+                        });
+                        continue;
+                    }
+                    // A signature may belong to ordinary text, without thought:true.
+                    // Preserve its bytes and part boundary on both replay paths.
+                    const clean = signature ? part.text : tagFilter.push(part.text);
+                    if (clean !== part.text) {
+                        editedParts ??= [...parts];
+                        editedParts[i] = { ...part, text: clean };
+                    }
+                    if (clean.length === 0) continue;
+                    partEvents.push({ kind: "text", delta: clean, rawHandled: true, ...(signature ? { rawGooglePart: part } : {}) });
                 }
-                const rawBuf = Buffer.from(`${frame}\n\n`, "utf8");
+                // Decide wire output only after every prose sibling has been
+                // cleaned. Each complete frame belongs to one event, regardless
+                // of how many structured deltas it supplies to the loop.
+                const storedParsed = editedParts || finishReason
+                    ? cloneChunk(parsed, { ...(editedParts ? { parts: editedParts } : {}), dropFinishReason: true })
+                    : parsed;
+                if (clipped) delete storedParsed.usageMetadata;
+                sawOutput ||= (editedParts ?? parts).some(hasGoogleOutput);
+                const hasNonCallOutput = !hasCallPart && nonCallPartsOf(storedParsed).length > 0;
+                if (callIndexes.length || (pending.size && hasNonCallOutput)) {
+                    // Later output cannot overtake signed parts in an unsettled
+                    // call frame. Replay its wire bytes in the same queue.
+                    const raw = storedParsed === parsed ? rawBuf : sseFrame(storedParsed);
+                    pendingFrames.push({ raw, parsed: storedParsed, callIndexes });
+                } else if (hasNonCallOutput) {
+                    const raw = storedParsed === parsed ? rawBuf : sseFrame(storedParsed);
+                    // A frame carrying prose is visible for the loop's retry
+                    // gate even when its first part is a signed thought.
+                    const carrier = partEvents.find(event => event.kind === "text") ?? partEvents.find(event => event.kind === "reasoning");
+                    if (carrier) carrier.raw = raw;
+                    else {
+                        if (partEvents.length > 0) yield* flushFilter();
+                        yield { kind: "meta", chunk: raw };
+                    }
+                }
+                yield* partEvents;
+                if (!clipped && callIndexes.length === 0 && !finishReason && parts.length === 0) {
+                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
+                }
+            };
+
+            const flushIncomplete = function* (): Generator<ParsedStreamEvent> {
+                if (pendingFrames.length) yield* replayPendingFrames(new Set());
+                yield* flushFilter();
+            };
+            let turnBled = false;
+            for await (const frame of guardedGoogleChunks(upstream, googleCandidateCount(requestBody))) {
+                let parsed = frame.parsed;
+                const usageMetadata = parsed.usageMetadata as Record<string, unknown> | undefined;
+                if (usageMetadata) lastUsage = readUsageMetadata(usageMetadata);
                 const candidates = parsed.candidates as Array<Record<string, unknown>> | undefined;
-                const candidate = candidates?.[0];
+                let candidate = candidates?.[0];
+                // Only candidate zero drives execution and re-request. Other
+                // indices have independent terminals and stay on the wire.
+                if (Array.isArray(candidates) && (candidates.length > 1 || candidate?.index)) {
+                    candidate = candidates.find((c, i) => (c?.index ?? i) === 0);
+                    if (!candidate) {
+                        const alternate = { ...parsed };
+                        delete alternate.usageMetadata;
+                        yield { kind: "meta", chunk: sseFrame(alternate) };
+                        continue;
+                    }
+                    const others: Record<string, unknown> = {
+                        ...parsed,
+                        candidates: candidates.flatMap((c, i) => c === candidate ? [] : [c && c.index === undefined ? { ...c, index: i } : c]),
+                    };
+                    delete others.usageMetadata;
+                    yield { kind: "meta", chunk: sseFrame(others) };
+                    parsed = { ...parsed, candidates: [candidate] };
+                }
+                const rawBuf = frame.changed || parsed !== frame.outer ? sseFrame(parsed) : Buffer.from(`${frame.raw}\n\n`, "utf8");
                 const content = candidate?.content as { parts?: GooglePart[] } | undefined;
                 const parts = Array.isArray(content?.parts) ? content.parts : [];
                 const finishReason = typeof candidate?.finishReason === "string" ? candidate.finishReason : undefined;
                 const feedback = parsed.promptFeedback as { blockReason?: unknown } | undefined;
                 const blockReason = typeof feedback?.blockReason === "string" ? feedback.blockReason : undefined;
-                const usageMetadata = parsed.usageMetadata as Record<string, unknown> | undefined;
-                if (usageMetadata) lastUsage = readUsageMetadata(usageMetadata);
-
                 const streamError = parsed.error;
                 if (streamError !== undefined && streamError !== null) {
-                    yield* flushBleed();
-                    yield* flushFilter();
+                    yield* flushIncomplete();
                     if (lastUsage && !usageEmitted) {
                         usageEmitted = true;
                         yield usageEvent();
@@ -789,8 +1096,7 @@ export function createGoogleAdapter(
                 // A prompt the safety filter refused up front carries no
                 // candidate at all; the client needs the reason as a terminal.
                 if (blockReason && !candidate && !sawDone) {
-                    yield* flushBleed();
-                    yield* flushFilter();
+                    yield* flushIncomplete();
                     sawDone = true;
                     yield { kind: "meta", chunk: rawBuf } as ParsedStreamEvent;
                     yield { kind: "done", finishReason: blockReason } as ParsedStreamEvent;
@@ -806,115 +1112,15 @@ export function createGoogleAdapter(
                     continue;
                 }
 
-                const callIndexes: number[] = [];
-                // Whether THIS chunk carries a functionCall part anywhere, not
-                // only before the part being forwarded: a chunk that will be
-                // replayed whole at settle must not also hand the client its
-                // text or reasoning now, and its sibling call parts must not
-                // ride along in an edited copy (a proxy call would leak there
-                // even when settle drops the chunk).
-                const hasCallPart = parts.some((p) => p && typeof p === "object" && p.functionCall !== undefined);
-                const partEvents: Array<Extract<ParsedStreamEvent, { kind: "text" | "reasoning" }>> = [];
-                // #1881: cleaned copies of the prose parts this chunk carried.
-                // When a call chunk's sibling prose was filtered, the settle-time
-                // replay must carry the CLEANED bytes (the stored entry is
-                // rebuilt from this), and the filtered part is NOT forwarded
-                // ahead of settle (no double-send, no original-bytes leak).
-                let editedParts: GooglePart[] | null = null;
-                for (let i = 0; i < parts.length; i++) {
-                    const part = parts[i];
-                    if (!part || typeof part !== "object") continue;
-                    // #7416: after a proven bleed the whole tail — prose and
-                    // functionCall parts alike — belongs to a turn that never
-                    // happened. Drop every later part in this chunk.
-                    if (turnBled) continue;
-                    const fc = part.functionCall as { name?: unknown; args?: unknown; id?: unknown } | undefined;
-                    if (fc) {
-                        const idx = callIndex++;
-                        callIndexes.push(idx);
-                        pending.set(idx, {
-                            index: idx,
-                            id: typeof fc.id === "string" ? fc.id : "",
-                            name: typeof fc.name === "string" ? fc.name : "",
-                            args: typeof fc.args === "string" ? fc.args : JSON.stringify(fc.args ?? {}),
-                            signature: typeof part.thoughtSignature === "string" ? part.thoughtSignature : "",
-                        });
-                        continue;
-                    }
-                    if (typeof part.text !== "string" || part.text.length === 0) continue;
-                    if (part.thought === true) {
-                        sawReasoning = true;
-                        // #1960: thought parts replay VERBATIM — never filtered
-                        // (thoughtSignature is verified byte-for-byte; see the
-                        // makeFilter note above).
-                        partEvents.push({
-                            kind: "reasoning",
-                            delta: part.text,
-                            rawHandled: true,
-                            ...(typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
-                                ? { signature: part.thoughtSignature }
-                                : {}),
-                        });
-                        continue;
-                    }
-                    // A signature may belong to ordinary text, without thought:true.
-                    // Preserve its bytes and part boundary on both replay paths.
-                    const signed = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0;
-                    let clean: string;
-                    if (signed) {
-                        // #1960: signature-bound text is forwarded verbatim —
-                        // it cannot be truncated without desyncing the
-                        // signature. Only its fence lines are tracked.
-                        bleed.fenceSync(part.text);
-                        clean = part.text;
-                    } else {
-                        const fed = bleed.feed(part.text);
-                        if (fed.bled) turnBled = true;
-                        clean = tagFilter.push(fed.emit);
-                    }
-                    if (clean !== part.text) {
-                        editedParts ??= [...parts];
-                        editedParts[i] = { ...part, text: clean };
-                    }
-                    if (clean.length === 0) continue;
-                    partEvents.push({ kind: "text", delta: clean, rawHandled: true, ...(signed ? { rawGooglePart: part } : {}) });
+                const current = { parsed, rawBuf, parts, finishReason };
+                if (frame.clipped?.has(0)) {
+                    if (parts.length) yield* emitFrame(current, true);
+                    turnBled = true;
+                    continue;
                 }
-                // Decide wire output only after every prose sibling has been
-                // cleaned. Each complete frame belongs to one event, regardless
-                // of how many structured deltas it supplies to the loop.
-                const storedParsed = editedParts || finishReason
-                    ? cloneChunk(parsed, { ...(editedParts ? { parts: editedParts } : {}), dropFinishReason: true })
-                    : parsed;
-                if (callIndexes.length > 0) {
-                    rawCallChunks.push({ json: storedParsed === parsed ? json : JSON.stringify(storedParsed), parsed: storedParsed, callIndexes });
-                } else if (!hasCallPart && nonCallPartsOf(storedParsed).length > 0) {
-                    if (partEvents.length === 0 && standaloneSigParts(parsed).length > 0) yield* flushFilter();
-                    const raw = storedParsed === parsed ? rawBuf : sseFrame(storedParsed);
-                    // A frame carrying prose is visible for the loop's retry
-                    // gate even when its first part is a signed thought.
-                    const carrier = partEvents.find(event => event.kind === "text") ?? partEvents[0];
-                    if (carrier) carrier.raw = raw;
-                    else yield { kind: "meta", chunk: raw } as ParsedStreamEvent;
-                }
-                yield* partEvents;
-                // #3158: standalone thoughtSignature parts modeled no event above
-                // and vanished from the client's stream. The complete frame
-                // above now owns their wire bytes; record the signatures once
-                // for the proxy-tool rebuild as well.
-                if (callIndexes.length === 0) {
-                    const sigParts = standaloneSigParts(parsed);
-                    if (sigParts.length > 0) {
-                        for (const sp of sigParts) {
-                            yield { kind: "standalone_signature", signature: sp.thoughtSignature } as ParsedStreamEvent;
-                        }
-                    }
-                }
-                if (callIndexes.length === 0 && !finishReason && parts.length === 0) {
-                    yield { kind: "meta", chunk: rawBuf, firstRoundOnly: true } as ParsedStreamEvent;
-                }
+                yield* emitFrame(current);
 
                 if (finishReason && !sawDone) {
-                    yield* flushBleed();
                     yield* flushFilter();
                     yield* settleToolCalls();
                     if (lastUsage && !usageEmitted) {
@@ -942,32 +1148,26 @@ export function createGoogleAdapter(
                         yield { kind: "done", finishReason, ...(truncated ? { truncated: true } : {}) } as ParsedStreamEvent;
                     }
                 }
-                // #7416: the turn bled — stop reading the upstream here; the
-                // post-loop block settles the round with STOP.
-                if (turnBled) break;
             }
 
-            // #7416: a hallucinated turn bleed ends the round here. The
-            // post-bleed parts never entered pending, so settle only sees
-            // the real turn's calls; the held bleed tail is discarded.
             if (turnBled && !sawDone) {
-                void upstream.cancel().catch(() => {});
                 yield* flushFilter();
                 yield* settleToolCalls();
+                if (!sawOutput) {
+                    yield { kind: "text", delta: GOOGLE_TURN_STOP_NOTICE, raw: buildChunk([{ text: GOOGLE_TURN_STOP_NOTICE }]) };
+                }
                 if (lastUsage && !usageEmitted) {
                     usageEmitted = true;
                     yield usageEvent();
                 }
                 sawDone = true;
-                maybeWarnDegenerate("STOP");
                 maybeSummarizeStrips();
                 loggerLog("warn", "[tag-echo] turn-bleed: truncated response at hallucinated user turn");
                 yield { kind: "done", finishReason: "STOP" } as ParsedStreamEvent;
             }
             // A stream that died mid-flight still has to hand the client the
             // usage it reported, and a held-back filter tail must not be lost.
-            yield* flushBleed();
-            yield* flushFilter();
+            yield* flushIncomplete();
             if (!sawDone && lastUsage && !usageEmitted) {
                 usageEmitted = true;
                 yield usageEvent();

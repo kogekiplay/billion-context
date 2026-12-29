@@ -44,6 +44,7 @@ import { getStore } from "../persist.js";
 import { CREDENTIAL_HEADER_RE, maskHeaderForLog, maskHeadersForLog, maskHostPortForDisplay, maskUrlForLog } from "../log-mask.js";
 import { createCommandcodeAdapter } from "../loop/adapter-commandcode.js";
 import { pickAdapter, runCompressLoop } from "../loop/index.js";
+import { googleCandidateCount, googleHandoffJson } from "../loop/adapter-google.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
@@ -2230,6 +2231,11 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // opt-in #371 fake-completion backstop buffers + retries first, same as
     // proxy mode (#473).
     if (prepared?.pluginMode) {
+        // Native Gemini array streams are JSON documents, not SSE. Keep
+        // CloudCode envelopes on the plugin lane (including retry frames).
+        const pluginSse = prepared.stream && !(prepared.protocol === "google"
+            && upstream.headers.get("content-type")?.includes("application/json"));
+        if (v1Active && pluginSse) installV1ResponseFramer(res);
         // m00885 provenance gate: the request body is where the kernel
         // injects its "[ACP absorb]" instruction, so only an absorb-instructed
         // request may have its whole-field tool-call prose dropped. wireBody
@@ -2255,7 +2261,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
             let pluginBody = upstream.body as ReadableStream<Uint8Array>;
             // #1295: the JSONL wire has no fake-completion shape to detect —
             // its finish event IS the terminal frame.
-            if (prepared.stream && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
+            if (pluginSse && !prepared.commandcode && maxFakeCompletionRetries() > 0) {
                 // #1900: retry from wireBody — the exact bytes this request's main
                 // attempt shipped (post wireTransform and any same-request re-send),
                 // never the raw client body: upstream may have rejected those raw
@@ -2266,6 +2272,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 const resolved = await resolveFakeCompletion(pluginBody, {
                     protocol: prepared.protocol,
                     wireBody,
+                    wrapBody: v1Active ? v1Wrap : undefined,
                     upstreamUrl,
                     reqHeaders: buildForwardHeaders(headers), resign: applyResign,
                     proxyUrl,
@@ -2284,7 +2291,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 pluginBody = a;
                 dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(prepared.session.id)}-raw.sse`);
             }
-            if (prepared.stream) {
+            if (pluginSse) {
                 // #2328: what the pipes know about the upstream HTTP response —
                 // first attempt's status/content-type (a resolveFakeCompletion
                 // re-send is not reflected; the pipes' own diag says which
@@ -2358,6 +2365,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         makeContinuationRefetch({
                             protocol: prepared.protocol,
                             body,
+                            wrapBody: v1Active ? v1Wrap : undefined,
                             model: throttleModel ?? prepared.google?.model,
                             upstreamUrl,
                             reqHeaders: buildForwardHeaders(headers), resign: applyResign,
@@ -2377,6 +2385,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                         hostOwnsTruncationRecovery,
                         degenerateRetryCfg?.maxAttempts,
                         opts.degenerateTurn,
+                        googleCandidateCount(prepared.parsedBody),
                     );
                 }
             } else {
@@ -2463,15 +2472,6 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         responseBody = a;
         dumpRaw = dumpStreamToFile(b, opts.dumpSse, `${Date.now()}-${safeSessionId(prepared.session.id)}-raw.sse`);
     }
-    // #3129: v1internal response envelope — unwrap upstream frames so every
-    // branch below (compress loop, strip pipes, JSON rewriter) reads a standard
-    // GenerateContentResponse, and wrap every frame written back to the client
-    // (including bili's synthesized acp_status / Compressed markers) into the
-    // {"response":...} envelope Antigravity's language_server requires.
-    if (v1Active && prepared !== null) {
-        installV1ResponseFramer(res);
-        if (responseBody) responseBody = v1UnwrapStream(responseBody);
-    }
     // We only rewrite when THIS request actually had the compress tool
     // injected (per-request). Non-injected requests (OpenAI title-gen
     // exclusion, ACP_NO_INJECT_TOOL, auto-mode classifier bypass) must NOT
@@ -2482,6 +2482,12 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
         prepared !== null &&
         prepared.compressInjected &&
         prepared.processedMessages.length > 0;
+    // #3129: only the compress loop needs bare responses. The strip pipes
+    // retain CloudCode metadata, and the framer wraps synthesized output.
+    if (v1Active && prepared !== null) {
+        installV1ResponseFramer(res);
+        if (useRewriter) responseBody = v1UnwrapStream(responseBody);
+    }
     if (!useRewriter || prepared === null) {
         // #2328: pipes cite the first upstream response's HTTP identity.
         const upstreamMeta: UpstreamMeta = {
@@ -2618,6 +2624,7 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                     hostOwnsTruncationRecovery,
                     degenerateRetryCfg?.maxAttempts,
                     opts.degenerateTurn,
+                    googleCandidateCount(p.parsedBody),
                 );
             }
         } else if (
@@ -2946,11 +2953,15 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
                 } else if (prepared.protocol === "responses") {
                     await withSessionLock(prepared.session, () => rewriteResponsesJsonResponseAsync(json, ctx, clientAbort.signal));
                 } else if (prepared.protocol === "google") {
-                    await withSessionLock(prepared.session, () => rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal));
+                    await withSessionLock(prepared.session, () => rewriteGoogleJsonResponseAsync(json, ctx, clientAbort.signal, () => {
+                        // A later tool or handoff failure must never restore
+                        // the untrusted suffix in the ordinary JSON fallback.
+                        text = JSON.stringify(json);
+                    }));
                 } else {
                     await withSessionLock(prepared.session, () => rewriteJsonResponseAsync(json, ctx, clientAbort.signal));
                 }
-                captureHandoffJson(reply, prepared.protocol, json);
+                captureHandoffJson(reply, prepared.protocol, reply && prepared.protocol === "google" ? googleHandoffJson([json]) : json);
                 reply?.save();
                 res.end(JSON.stringify(json));
             } catch {

@@ -6,27 +6,53 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { createCore, defaultConfig } from "acp-kernel";
-import { resolveUpstream, startServer } from "../src/server.ts";
-import { forward } from "../src/server/relay.ts";
-import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import type { ProxyOptions } from "../src/config.ts";
-import { _setForTest as setRegistryForTest } from "../src/registry.ts";
-import { DecodedRequestAdmission, MAX_REQUEST_BYTES } from "../src/request-body-budget.ts";
+import type { DecodedRequestAdmission as AdmissionInstance } from "../src/request-body-budget.ts";
 
-// #3128: assert the LEGACY byte-budget behavior at the old 100/200/100 MiB caps (receive /
-// decoded / outbound). Pin the knobs to those exact values so every stage below stays
-// independent of the new 5 GiB shipped defaults (covered by knobs-config-precedence).
-process.env.BILI_RECEIVE_BODY_BYTES = "104857600";
-process.env.BILI_DECODED_BODY_BYTES = "209715200";
-process.env.BILI_OUTBOUND_BODY_BYTES = "104857600";
+const ENV_KEYS = [
+    "HOME",
+    "XDG_STATE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "BILI_SESSIONS_DIR",
+    "BILI_PERSIST",
+    "BILI_RECEIVE_BODY_BYTES",
+    "BILI_DECODED_BODY_BYTES",
+    "BILI_OUTBOUND_BODY_BYTES",
+] as const;
+const ORIGINAL_ENV: Record<string, string | undefined> = {};
+for (const key of ENV_KEYS) ORIGINAL_ENV[key] = process.env[key];
 
+// Isolate environment before dynamically importing server modules so module-init never reads real HOME.
+// #3128: pin the knobs to the legacy 100/200/100 MiB caps (receive / decoded / outbound) so every
+// stage below stays independent of the shipped 5 GiB defaults (covered by knobs-config-precedence).
 const isolation = mkdtempSync(join(tmpdir(), "bili-request-budget-"));
+process.env.HOME = isolation;
 process.env.XDG_STATE_HOME = join(isolation, "state");
 process.env.XDG_DATA_HOME = join(isolation, "data");
 process.env.XDG_CACHE_HOME = join(isolation, "cache");
 process.env.XDG_CONFIG_HOME = join(isolation, "config");
-test.after(() => rmSync(isolation, { recursive: true, force: true }));
+process.env.BILI_SESSIONS_DIR = join(isolation, "sessions");
+process.env.BILI_PERSIST = "0";
+process.env.BILI_RECEIVE_BODY_BYTES = "104857600";
+process.env.BILI_DECODED_BODY_BYTES = "209715200";
+process.env.BILI_OUTBOUND_BODY_BYTES = "104857600";
+test.after(() => {
+    for (const key of ENV_KEYS) {
+        const value = ORIGINAL_ENV[key];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    }
+    rmSync(isolation, { recursive: true, force: true });
+});
+
+const { createCore, defaultConfig } = await import("acp-kernel");
+const { resolveUpstream, startServer } = await import("../src/server.ts");
+const { forward } = await import("../src/server/relay.ts");
+const { SessionStore, _setStoreForTest } = await import("../src/persist.ts");
+const { _setForTest: setRegistryForTest } = await import("../src/registry.ts");
+const { DecodedRequestAdmission, MAX_REQUEST_BYTES } = await import("../src/request-body-budget.ts");
 
 async function fixture(run: (base: string, opts: ProxyOptions, calls: Buffer[]) => Promise<void>): Promise<void> {
     _setStoreForTest(new SessionStore({ enabled: false }));
@@ -98,8 +124,8 @@ function largeMsgBody(): Buffer {
     return (sharedLargeMsgBody ??= largeBody(false));
 }
 
-async function send(base: string, body: Buffer, session: string, headers: Record<string, string> = {}): Promise<Response> {
-    return fetch(`${base}/responses`, { method: "POST", headers: { "content-type": "application/json", "content-encoding": "gzip", "session-id": session, ...headers }, body: new Uint8Array(body) });
+async function send(base: string, body: Buffer, session: string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {
+    return fetch(`${base}/responses`, { method: "POST", headers: { "content-type": "application/json", "content-encoding": "gzip", "session-id": session, ...headers }, body: new Uint8Array(body), signal });
 }
 
 test("over-budget rebuilt bodies stop at the forward-stage byte budget without touching upstream, whether images sit in messages or tool outputs", async () => {
@@ -127,28 +153,55 @@ test("rebuilt over-budget requests stop with a forward-stage 413 without contact
     });
 });
 
-test("third large decode gets retryable admission error, then hits the forward-stage budget once a slot is released", async () => {
+test("ninth large waiter returns retryable 503 while 2 active + 8 queued hold slots, small traffic passes, and retry hits forward-stage 413 after release", { timeout: 30_000 }, async () => {
     await fixture(async (base, _opts, calls) => {
         const a = new DecodedRequestAdmission(), b = new DecodedRequestAdmission();
         const compressed = largeMsgBody();
+        const controllers = Array.from({ length: 8 }, () => new AbortController());
+        const admissions = Array.from({ length: 8 }, () => new DecodedRequestAdmission());
+        let waiters: Promise<unknown>[] = [];
         a.observe(MAX_REQUEST_BYTES + 1); b.observe(MAX_REQUEST_BYTES + 1);
         try {
-            const r = await send(base, compressed, "busy-large");
-            assert.equal(r.status, 503);
-            assert.equal(r.headers.get("retry-after"), "1");
-            assert.equal((await r.json() as { error: { stage: string } }).error.stage, "decode");
+            // Deterministically occupy all 8 queue slots with zero-copy lightweight waiters.
+            waiters = admissions.map((admission, index) =>
+                admission.decode(1, controllers[index].signal, () => {}, async (onBytes) => {
+                    onBytes(MAX_REQUEST_BYTES + 1);
+                    return { body: Buffer.alloc(0) };
+                }),
+            );
+            await Promise.resolve();
+
+            const overflow = await send(base, compressed, "busy-large-overflow", {}, AbortSignal.timeout(10_000));
+            assert.equal(overflow.status, 503);
+            assert.equal(overflow.headers.get("retry-after"), "1");
+            const busyError = await overflow.json() as { error: { type: string; stage: string; message: string } };
+            assert.equal(busyError.error.type, "request_body_busy");
+            assert.equal(busyError.error.stage, "decode");
+            assert.ok(busyError.error.message.length > 0);
             assert.equal(calls.length, 0);
-            const small = await send(base, gzipSync(Buffer.from(JSON.stringify({ model: "gpt-5", input: [recent] }))), "small-during-busy");
+
+            const small = await send(base, gzipSync(Buffer.from(JSON.stringify({ model: "gpt-5", input: [recent] }))), "small-during-busy", {}, AbortSignal.timeout(10_000));
             assert.equal(small.status, 200, await small.text());
             assert.equal(calls.length, 1, "normal traffic must not use the large-body slots");
+
+            for (const controller of controllers) controller.abort();
+            await Promise.allSettled(waiters);
+            for (const admission of admissions) admission.release();
             a.release();
-            const again = await send(base, compressed, "busy-large-retry");
+
+            const again = await send(base, compressed, "busy-large-retry", {}, AbortSignal.timeout(10_000));
             assert.equal(again.status, 413);
             const error = await again.json() as { error: { stage: string; type: string } };
             assert.equal(error.error.stage, "forward");
             assert.equal(error.error.type, "request_too_large");
             assert.equal(calls.length, 1, "the over-budget retry must not reach upstream either");
-        } finally { a.release(); b.release(); }
+        } finally {
+            for (const controller of controllers) controller.abort();
+            await Promise.allSettled(waiters);
+            for (const admission of admissions) admission.release();
+            a.release();
+            b.release();
+        }
     });
 });
 
@@ -172,7 +225,7 @@ test("disconnect during a large decode cancels before forwarding and releases th
         const compressed = largeBody(false, 12 * 1024 * 1024);
         const observe = DecodedRequestAdmission.prototype.observe;
         const release = DecodedRequestAdmission.prototype.release;
-        let observed: DecodedRequestAdmission | undefined;
+        let observed: AdmissionInstance | undefined;
         let cancelled = false;
         let client: http.ClientRequest;
         let done: () => void = () => {};

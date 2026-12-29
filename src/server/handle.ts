@@ -224,7 +224,7 @@ export async function handle(
                 return;
             }
             await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, new DecodedRequestAdmission(), new AbortController().signal));
+                handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal));
             return;
         }
         // #3248 capabilities probe: GET on the turn path (loopback-gated like
@@ -316,7 +316,7 @@ export async function handle(
                     return;
                 }
                 await handleIncrementalTurn(req, res, log, (syntheticReq, synRes) =>
-                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, new DecodedRequestAdmission(), new AbortController().signal), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
+                    handleRequest(syntheticReq, synRes, opts, core, config, log, instanceId, instanceStartedAt, proxyWatchers, initialWatcherPid, adminCtx, admission, decodingAbort.signal), (req.url ?? "/v1/messages").split("?", 2)[0], raw);
                 return;
             }
             // Marker'd but full-resend: replay through the normal pipeline with
@@ -597,14 +597,11 @@ async function handleRequest(
         // (e.g. GET /models) must forward raw bytes without content-encoding decode.
         if (!passthroughMark && protocol !== null && bodyBuffer.length > 0) {
             try {
-                const decoded = await decodeRequestBody(headerValue(req, "content-encoding"), bodyBuffer, knobLimitsDecodedBytes(), { signal: decodingSignal, onBytes: (bytes) => admission.observe(bytes) });
-                // #5794: identity (uncompressed) bodies never fire the onBytes
-                // hook above — it only runs inside the decompression path — so
-                // they were invisible to the large-body slot budget (a 51.2 MiB
-                // plain-JSON body consumed no slot at all). Observe the decoded
-                // size here; idempotent — a compressed body already observed
-                // via onBytes is admitted and this no-ops.
-                admission.observe(decoded.body.byteLength);
+                const encoding = headerValue(req, "content-encoding");
+                const decodeLimit = knobLimitsDecodedBytes();
+                const decoded = await admission.decode(bodyBuffer.byteLength, decodingSignal, log, (onBytes) =>
+                    decodeRequestBody(encoding, bodyBuffer, decodeLimit, { signal: decodingSignal, onBytes }));
+                if (decodingSignal.aborted || res.destroyed) return;
                 // #5794 item 2: the slot budget above caps CONCURRENCY of large
                 // decodes; a SINGLE oversized body still burns the event loop
                 // for seconds in the JSON.parse + normalization sweep (the
@@ -648,7 +645,7 @@ async function handleRequest(
     } catch (err) {
         if (decodingSignal.aborted || res.destroyed) return;
         if (err instanceof DecodedRequestBusyError) {
-            log("warn", "503: large decoded request budget is busy");
+            log("warn", `[request-body] 503: large decoded request budget is busy reason=${err.reason ?? "busy"}`);
             res.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
             res.end(JSON.stringify({ error: { type: "request_body_busy", stage: "decode", message: err.message } }));
             return;
